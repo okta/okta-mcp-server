@@ -369,10 +369,39 @@ class TestUpdatePolicyRuleStatus:
 
     @pytest.mark.asyncio
     @patch("okta_mcp_server.tools.policies.policies.get_okta_client")
-    async def test_deactivation_does_not_prompt_for_confirmation(self, mock_get_client, ctx_elicit_accept_true):
+    async def test_deactivation_asks_for_confirmation(self, mock_get_client, ctx_elicit_accept_true):
         client = _status_client(replaced=_rule("ACTIVE"), fetched=_rule("INACTIVE"))
         mock_get_client.return_value = client
 
-        await self._update(ctx_elicit_accept_true, "INACTIVE")
+        result = await self._update(ctx_elicit_accept_true, "INACTIVE")
+
+        ctx_elicit_accept_true.elicit.assert_awaited_once()
+        client.deactivate_policy_rule.assert_awaited_once_with(POLICY_ID, RULE_ID)
+        assert result["status"] == "INACTIVE"
+        assert "warning" not in result
+
+    @pytest.mark.asyncio
+    @patch("okta_mcp_server.tools.policies.policies.get_okta_client")
+    @pytest.mark.parametrize("ctx_name", ["ctx_elicit_accept_false", "ctx_elicit_decline", "ctx_elicit_cancel"])
+    async def test_deactivation_not_confirmed_keeps_status_and_warns(self, mock_get_client, ctx_name, request):
+        ctx = request.getfixturevalue(ctx_name)
+        client = _status_client(replaced=_rule("ACTIVE"))
+        mock_get_client.return_value = client
+
+        result = await self._update(ctx, "INACTIVE")
+
+        client.deactivate_policy_rule.assert_not_called()
+        client.get_policy_rule.assert_not_called()
+        assert result["status"] == "ACTIVE"
+        assert "deactivation was not confirmed" in result["warning"]
+        assert "deactivate_policy_rule" in result["warning"]
+
+    @pytest.mark.asyncio
+    @patch("okta_mcp_server.tools.policies.policies.get_okta_client")
+    async def test_activation_does_not_prompt(self, mock_get_client, ctx_elicit_accept_true):
+        client = _status_client(replaced=_rule("INACTIVE"), fetched=_rule("ACTIVE"))
+        mock_get_client.return_value = client
+
+        await self._update(ctx_elicit_accept_true, "ACTIVE")
 
         ctx_elicit_accept_true.elicit.assert_not_called()

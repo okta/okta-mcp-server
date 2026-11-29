@@ -703,6 +703,10 @@ async def update_policy_rule(
               ``status`` in the replace body, so when it differs from the
               rule's status after the replace, this tool activates or
               deactivates the rule and returns the re-fetched result.
+              Deactivating asks the user for confirmation first, exactly like
+              deactivate_policy_rule; if confirmation isn't given, the rule is
+              still replaced but keeps its current status, and a ``warning``
+              says so.
             - conditions (dict, optional): Rule conditions
             - actions (dict, required for most types): Rule actions
             See create_policy_rule for PASSWORD, SIGN_ON and ACCESS_POLICY
@@ -736,12 +740,25 @@ async def update_policy_rule(
         if requested is None or _status_value(rule) == requested:
             return rule
 
-        # The replace succeeded but left the status unchanged. Apply the
-        # requested status with the lifecycle call. This goes to the SDK
-        # directly rather than the deactivate_policy_rule tool: the caller
-        # asked for this exact status in this call, and the replace itself
-        # is already a full overwrite of the rule.
-        lifecycle = okta_client.activate_policy_rule if requested == "ACTIVE" else okta_client.deactivate_policy_rule
+        # The replace succeeded but left the status unchanged; apply it with
+        # the lifecycle call. Deactivating goes through the same confirmation
+        # as the deactivate_policy_rule tool, so update_policy_rule can't be
+        # used to deactivate a rule without it.
+        if requested == "INACTIVE":
+            outcome = await elicit_or_fallback(
+                ctx,
+                message=DEACTIVATE_POLICY_RULE.format(rule_id=rule_id, policy_id=policy_id),
+                schema=DeactivateConfirmation,
+                auto_confirm_on_fallback=True,
+            )
+            if not outcome.confirmed:
+                logger.info(f"Deactivation after replace not confirmed for rule {rule_id} in policy {policy_id}")
+                return _status_mismatch(
+                    rule, requested, rule_id, "The rule was replaced, but deactivation was not confirmed."
+                )
+            lifecycle = okta_client.deactivate_policy_rule
+        else:
+            lifecycle = okta_client.activate_policy_rule
         logger.info(f"Setting rule {rule_id} in policy {policy_id} to {requested} after replace")
         lifecycle_err = (await lifecycle(policy_id, rule_id))[-1]
         if lifecycle_err:
