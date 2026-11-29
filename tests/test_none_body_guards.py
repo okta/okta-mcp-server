@@ -102,6 +102,16 @@ POLICY_ID = "rstABCDEfghIJKLmnop1"
 RULE_ID = "ruleABCDEfghIJKLmnop"
 
 
+def _executor_client_with_empty_body() -> MagicMock:
+    """Client whose request executor returns a successful response with an empty body."""
+    executor = MagicMock()
+    executor.create_request = AsyncMock(return_value=({"method": "X"}, None))
+    executor.execute = AsyncMock(return_value=(MagicMock(), "", None))
+    client = MagicMock()
+    client.get_request_executor.return_value = executor
+    return client
+
+
 def _assert_error_dict(result, *, must_contain: str) -> None:
     """Common contract for a None-body guard: dict with a non-null error string
     that references the follow-up tool the caller should use."""
@@ -627,8 +637,9 @@ class TestPoliciesNoneBodyGuards:
     async def test_create_policy_none_body_returns_error_dict(
         self, mock_get_client, ctx_no_elicitation
     ):
-        client = AsyncMock()
-        client.create_policy.return_value = (None, MagicMock(), None)
+        # create_policy / update_policy send through the request executor
+        # (see policies._policy_request); an empty body parses to None.
+        client = _executor_client_with_empty_body()
         mock_get_client.return_value = client
 
         result = await create_policy(
@@ -643,8 +654,9 @@ class TestPoliciesNoneBodyGuards:
     async def test_update_policy_none_body_returns_error_dict(
         self, mock_get_client, ctx_no_elicitation
     ):
-        client = AsyncMock()
-        client.replace_policy.return_value = (None, MagicMock(), None)
+        # create_policy / update_policy send through the request executor
+        # (see policies._policy_request); an empty body parses to None.
+        client = _executor_client_with_empty_body()
         mock_get_client.return_value = client
 
         result = await update_policy(

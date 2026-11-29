@@ -5,7 +5,9 @@
 # Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and limitations under the License.
 
-from typing import Any, Dict, Optional
+import json
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 from loguru import logger
 from mcp.server.fastmcp import Context
@@ -26,6 +28,149 @@ from okta_mcp_server.utils.messages import (
 from okta_mcp_server.utils.scope_guard import require_scopes
 from okta_mcp_server.utils.serialization import json_response, none_body_error
 from okta_mcp_server.utils.validation import validate_ids
+
+
+# ---------------------------------------------------------------------------
+# Policy create / replace helpers
+# ---------------------------------------------------------------------------
+#
+# create_policy / update_policy send ``policy_data`` to Okta as given, through
+# the SDK's request executor, instead of through ``client.create_policy`` /
+# ``client.replace_policy``:
+#
+# * Those SDK methods coerce a dict to the base ``Policy`` model, which has no
+#   ``conditions`` or ``settings`` fields, so both were silently dropped. With
+#   no group condition, Okta scopes the policy to "Everyone".
+# * The typed subclasses are not a safe substitute: ``AccessPolicy`` cannot
+#   deserialize Okta's own response (``_embedded.resourceType``),
+#   ``DeviceSignalCollectionPolicy`` rejects its own type value, and
+#   ``PasswordPolicy`` injects complexity defaults the caller didn't send --
+#   which a full-replace PUT would then write to the org.
+#
+# Okta also ignores ``status`` in the request body: create honours only the
+# ``activate`` query parameter, and replace keeps the current status. The tools
+# apply the requested status through those APIs and then verify the result.
+
+_VALID_POLICY_STATUSES = ("ACTIVE", "INACTIVE")
+
+
+def _requested_policy_status(policy_data: Dict[str, Any]) -> Optional[str]:
+    """Return the requested ``status`` upper-cased, or ``None`` if omitted.
+
+    Raises:
+        ValueError: If ``status`` is present but is not ACTIVE or INACTIVE.
+    """
+    raw = policy_data.get("status")
+    if raw is None:
+        return None
+    status = str(raw).strip().upper()
+    if status not in _VALID_POLICY_STATUSES:
+        raise ValueError(
+            f"Invalid policy: unsupported 'status' value {raw!r}. "
+            f"Set 'status' to one of: {', '.join(_VALID_POLICY_STATUSES)}, or omit it."
+        )
+    return status
+
+
+def _normalised_policy_body(policy_data: Dict[str, Any], *, require_type: bool) -> Dict[str, Any]:
+    """Validate ``policy_data`` and return the request body to send.
+
+    ``type`` and ``status`` are upper-cased; every other field is passed
+    through unchanged. The caller's dict is not mutated.
+
+    Raises:
+        ValueError: If ``type`` is required but missing, or ``status`` is invalid.
+    """
+    if not isinstance(policy_data, dict):
+        raise ValueError("Invalid policy: policy_data must be an object.")
+    body = dict(policy_data)
+    raw_type = body.get("type")
+    if raw_type:
+        body["type"] = str(raw_type).strip().upper()
+    elif require_type:
+        raise ValueError(
+            "Invalid policy: policy_data is missing the required 'type' field (for example "
+            "PASSWORD, OKTA_SIGN_ON, ACCESS_POLICY, MFA_ENROLL, PROFILE_ENROLLMENT)."
+        )
+    status = _requested_policy_status(body)
+    if status is not None:
+        body["status"] = status
+    return body
+
+
+async def _policy_request(
+    client: Any, method: str, url: str, body: Optional[Dict[str, Any]] = None
+) -> Tuple[Optional[Dict[str, Any]], Optional[Any]]:
+    """Send a policy request through the SDK's request executor, bypassing model coercion.
+
+    The body is forwarded verbatim (``keep_empty_params=True``), so values such
+    as ``"exclude": []`` reach Okta as sent.
+
+    Returns:
+        ``(parsed_body, error)``. ``parsed_body`` is ``None`` when the body is
+        empty or ``error`` is set.
+    """
+    executor = client.get_request_executor()
+    request, err = await executor.create_request(
+        method=method, url=url, body=body, headers={}, oauth=False, keep_empty_params=True
+    )
+    if err:
+        return None, err
+    _, response_body, err = await executor.execute(request)
+    if err:
+        return None, err
+    return (json.loads(response_body) if response_body else None), None
+
+
+def _policy_url(policy_id: Optional[str] = None, **query: str) -> str:
+    url = "/api/v1/policies"
+    if policy_id is not None:
+        url += "/" + quote(policy_id, safe="")
+    if query:
+        url += "?" + "&".join(f"{k}={v}" for k, v in query.items())
+    return url
+
+
+def _group_ids(policy: Dict[str, Any], key: str) -> Optional[List[str]]:
+    groups = ((policy.get("conditions") or {}).get("people") or {}).get("groups") or {}
+    value = groups.get(key)
+    return None if value is None else sorted(value)
+
+
+def _policy_mismatches(requested: Dict[str, Any], actual: Dict[str, Any]) -> List[str]:
+    """Describe every requested status / group-scope value the returned policy doesn't have."""
+    problems = []
+    want_status = requested.get("status")
+    if want_status is not None and actual.get("status") != want_status:
+        problems.append(f"status: requested {want_status}, got {actual.get('status')}")
+    for key in ("include", "exclude"):
+        want = _group_ids(requested, key)
+        if want is None:
+            continue
+        got = _group_ids(actual, key) or []
+        if want != got:
+            problems.append(f"conditions.people.groups.{key}: requested {want}, got {got}")
+    return problems
+
+
+def _with_mismatch_warning(
+    requested: Dict[str, Any], actual: Dict[str, Any], note: str = ""
+) -> Dict[str, Any]:
+    """Return ``actual``, plus a ``warning`` if it differs from what was requested."""
+    problems = _policy_mismatches(requested, actual)
+    if not problems and not note:
+        return actual
+    parts = []
+    if problems:
+        parts.append("The policy Okta returned does not match the request: " + "; ".join(problems) + ".")
+    if note:
+        parts.append(note)
+    if any(p.startswith("status:") for p in problems):
+        fix = "activate_policy" if requested.get("status") == "ACTIVE" else "deactivate_policy"
+        parts.append(f"Call {fix}(policy_id={actual.get('id')!r}) to set the status.")
+    message = " ".join(parts)
+    logger.warning(message)
+    return {**actual, "warning": message}
 
 
 # Mapping from Okta policy rule type → typed SDK model class.
@@ -204,19 +349,42 @@ async def create_policy(ctx: Context, policy_data: Dict[str, Any]) -> Optional[D
             POST_AUTH_SESSION, ENTITY_RISK, DEVICE_SIGNAL_COLLECTION)
             - name (str, required): Policy name
             - description (str, optional): Policy description
-            - status (str, optional): ACTIVE or INACTIVE (default: ACTIVE)
+            - status (str, optional): ACTIVE (default) or INACTIVE. Okta ignores
+              ``status`` in the request body, so INACTIVE is applied by creating
+              the policy with ``activate=false``.
             - priority (int, optional): Priority of the policy
-            - conditions (dict, optional): Policy conditions
+            - conditions (dict, optional): Policy conditions. Scope the policy
+              with ``{"people": {"groups": {"include": ["<groupId>", ...]}}}``.
+              If no group is given, Okta applies the policy to the "Everyone"
+              group.
             - settings (dict, optional): Policy-specific settings
 
+        The body is sent to Okta as given (``type`` and ``status`` are
+        upper-cased), so any field Okta accepts for the policy type is kept.
+
+    Example (PASSWORD policy, inactive, scoped to one group)::
+
+        {
+            "type": "PASSWORD",
+            "name": "Contractors password policy",
+            "status": "INACTIVE",
+            "conditions": {"people": {"groups": {"include": ["00g1abcd2EFGH3ijk4l5"]}}},
+            "settings": {"password": {"complexity": {"minLength": 12}}},
+        }
+
     Returns:
-        Dict containing the created policy details.
+        Dict containing the created policy details, or an ``error`` key on
+        failure. If the created policy's ``status`` or
+        ``conditions.people.groups`` differs from the request, the policy is
+        returned with a ``warning`` key describing each difference.
     """
     manager = ctx.request_context.lifespan_context.okta_auth_manager
     okta_client = await get_okta_client(manager)
 
     try:
-        policy, _, err = await okta_client.create_policy(policy_data)
+        body = _normalised_policy_body(policy_data, require_type=True)
+        query = {"activate": "false"} if body.get("status") == "INACTIVE" else {}
+        policy, err = await _policy_request(okta_client, "POST", _policy_url(**query), body)
 
         if err:
             logger.error(f"Error creating policy: {err}")
@@ -225,11 +393,11 @@ async def create_policy(ctx: Context, policy_data: Dict[str, Any]) -> Optional[D
         if policy is None:
             return none_body_error(
                 "create_policy",
-                f"creating policy {policy_data.get('name', 'N/A')!r}",
+                f"creating policy {body.get('name', 'N/A')!r}",
                 "Use list_policies(type=...) to confirm and retrieve the new policy.",
             )
 
-        return policy
+        return _with_mismatch_warning(body, policy)
 
     except Exception as e:
         logger.error(f"Exception creating policy: {e}")
@@ -243,18 +411,37 @@ async def create_policy(ctx: Context, policy_data: Dict[str, Any]) -> Optional[D
 async def update_policy(ctx: Context, policy_id: str, policy_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Update an existing policy.
 
+    This is a full replace (HTTP PUT), not a partial patch: send the complete
+    policy. Fields left out -- including ``conditions`` -- are reset, and a
+    policy with no group condition applies to the "Everyone" group. Retrieve
+    the current policy with get_policy() first and modify that.
+
     Parameters:
         policy_id (str, required): The ID of the policy to update.
-        policy_data (dict, required): The updated policy configuration.
+        policy_data (dict, required): The complete policy configuration, in the
+            same shape as create_policy (``type``, ``name``, ``conditions``,
+            ``settings``, ...). The body is sent to Okta as given.
+            - status (str, optional): ACTIVE or INACTIVE. If omitted, the
+              policy keeps its current status. Okta ignores ``status`` in the
+              replace body, so when it differs from the policy's status after
+              the replace, this tool activates or deactivates the policy.
+              Deactivating asks the user for confirmation first, exactly like
+              deactivate_policy; if confirmation isn't given, the policy is
+              still replaced but keeps its current status, and a ``warning``
+              says so.
 
     Returns:
-        Dict containing the updated policy details.
+        Dict containing the updated policy details, or an ``error`` key on
+        failure. If the final ``status`` or ``conditions.people.groups``
+        differs from the request, the policy is returned with a ``warning``
+        key describing each difference.
     """
     manager = ctx.request_context.lifespan_context.okta_auth_manager
     okta_client = await get_okta_client(manager)
 
     try:
-        policy, _, err = await okta_client.replace_policy(policy_id, policy_data)
+        body = _normalised_policy_body(policy_data, require_type=False)
+        policy, err = await _policy_request(okta_client, "PUT", _policy_url(policy_id), body)
 
         if err:
             logger.error(f"Error updating policy {policy_id}: {err}")
@@ -267,7 +454,51 @@ async def update_policy(ctx: Context, policy_id: str, policy_data: Dict[str, Any
                 "Re-fetch with get_policy() to confirm the current state.",
             )
 
-        return policy
+        requested = body.get("status")
+        if requested is None or policy.get("status") == requested:
+            return _with_mismatch_warning(body, policy)
+
+        # The replace succeeded but left the status unchanged; apply it with
+        # the lifecycle call. Deactivating goes through the same confirmation
+        # as the deactivate_policy tool, so update_policy can't be used to
+        # deactivate a policy without it.
+        if requested == "INACTIVE":
+            outcome = await elicit_or_fallback(
+                ctx,
+                message=DEACTIVATE_POLICY.format(policy_id=policy_id),
+                schema=DeactivateConfirmation,
+                auto_confirm_on_fallback=True,
+            )
+            if not outcome.confirmed:
+                logger.info(f"Deactivation after replace not confirmed for policy {policy_id}")
+                return _with_mismatch_warning(
+                    body, policy, "The policy was replaced, but deactivation was not confirmed, so it is still ACTIVE."
+                )
+            lifecycle = okta_client.deactivate_policy
+        else:
+            lifecycle = okta_client.activate_policy
+
+        logger.info(f"Setting policy {policy_id} to {requested} after replace")
+        lifecycle_err = (await lifecycle(policy_id))[-1]
+        if lifecycle_err:
+            logger.error(f"Error setting status {requested} on policy {policy_id}: {lifecycle_err}")
+            return _with_mismatch_warning(
+                body, policy, f"The policy was replaced, but changing its status failed: {lifecycle_err}."
+            )
+
+        refreshed, get_err = await _policy_request(okta_client, "GET", _policy_url(policy_id))
+        if get_err or refreshed is None:
+            logger.warning(f"Could not re-fetch policy {policy_id} after setting status: {get_err}")
+            return {
+                **policy,
+                "status": requested,
+                "warning": (
+                    f"Status was set to {requested}, but re-reading the policy failed, so the other fields are "
+                    "from the replace response. Use get_policy() to confirm."
+                ),
+            }
+
+        return _with_mismatch_warning(body, refreshed)
 
     except Exception as e:
         logger.error(f"Exception updating policy: {e}")
