@@ -39,6 +39,9 @@ All notable changes to this project will be documented in this file.
 - Creating or modifying `devicePostureChecks` through this server is **not supported** — it is read-only. Supporting it on the write path requires a nested input schema for the posture-check structure, which depends on the authoritative shape being documented. Use the Okta Admin Console (Security → Device Assurance) to configure them.
 - Upstream SDK bug still to be filed: `DevicePostureChecks.include` should be typed `List[Dict[str, Any]]` or a nested model rather than `List[StrictStr]`. Once fixed upstream the local patch can be removed.
 
+### Bug Fixes
+- Fixed `replace_email_customization` rejecting a replace of the default customization with **E0000185** when `is_default` was omitted. The PUT is a full replace and the SDK leaves `None` fields out of the body, so an omitted `isDefault` reached Okta as `false` — and a template must always keep one default. When `is_default` is not passed, the tool now reads the customization first and carries its current value; an explicit `True` / `False` is sent unchanged with no extra request.
+
 ### Documentation
 - Scope note: `[tool.uv] constraint-dependencies` is uv-specific config and is **not** carried in published wheel metadata, so PyPI installs (`uvx`, `pipx`, `pip`) resolve fresh from `[project] dependencies` and do not inherit the transitive floors above. Those protect the Docker image, CI, and repo-based installs; closing the gap for PyPI consumers needs the upstream bumps in `okta` (`aiohttp`, `PyJWT`, `requests`).
 
