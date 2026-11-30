@@ -11,7 +11,6 @@ from loguru import logger
 from mcp.server.fastmcp import Context
 
 import okta.models as okta_models
-from okta.models.policy_rule import PolicyRule
 
 from okta_mcp_server.server import mcp
 from okta_mcp_server.utils.client import get_okta_client
@@ -24,7 +23,7 @@ from okta_mcp_server.utils.messages import (
     DELETE_POLICY_RULE,
 )
 from okta_mcp_server.utils.scope_guard import require_scopes
-from okta_mcp_server.utils.serialization import json_response, none_body_error
+from okta_mcp_server.utils.serialization import json_response, none_body_error, to_jsonable
 from okta_mcp_server.utils.validation import validate_ids
 
 
@@ -51,11 +50,88 @@ def _build_policy_rule_model(rule_data: Dict[str, Any]) -> Any:
     The base PolicyRule model lacks type-specific fields such as `actions` and
     `conditions`. Without this mapping those fields are silently dropped, causing
     Okta API 400 errors like "Expecting an action but none were found".
+
+    ``type`` is required: it selects the model class. It is matched
+    case-insensitively and normalised to upper case before deserialising, so
+    ``"password"`` and ``"PASSWORD"`` are equivalent.
+
+    Raises:
+        ValueError: If ``type`` is missing or is not a supported rule type. The
+            message lists the valid values.
     """
-    rule_type = str(rule_data.get("type", "")).upper()
-    model_cls = _POLICY_RULE_MODEL_MAP.get(rule_type, PolicyRule)
+    raw_type = rule_data.get("type")
+    rule_type = str(raw_type or "").strip().upper()
+    model_cls = _POLICY_RULE_MODEL_MAP.get(rule_type)
+    if model_cls is None:
+        valid = ", ".join(sorted(_POLICY_RULE_MODEL_MAP))
+        if not rule_type:
+            problem = "rule_data is missing the required 'type' field"
+        else:
+            problem = f"rule_data has an unsupported 'type' value {raw_type!r}"
+        raise ValueError(
+            f"Invalid policy rule: {problem}. Set 'type' to one of: {valid}. "
+            "It must match the parent policy's type (e.g. PASSWORD rules for a PASSWORD policy, "
+            "SIGN_ON rules for an OKTA_SIGN_ON policy). Use get_policy(policy_id) to check the policy type."
+        )
+    normalised = {**rule_data, "type": rule_type}
+    status = _requested_status(rule_data)
+    if status is not None:
+        normalised["status"] = status
     logger.debug(f"Using model class '{model_cls.__name__}' for rule type '{rule_type}'")
-    return model_cls.from_dict(rule_data)
+    return model_cls.from_dict(normalised)
+
+
+_VALID_RULE_STATUSES = ("ACTIVE", "INACTIVE")
+
+
+def _requested_status(rule_data: Dict[str, Any]) -> Optional[str]:
+    """Return the ``status`` the caller asked for, upper-cased, or ``None`` if omitted.
+
+    Okta ignores ``status`` in the body of a rule create or replace: a create
+    honours only the ``activate`` query parameter, and a replace keeps the
+    rule's current status. The rule tools therefore read the requested status
+    here and apply it through the API that actually controls it.
+
+    Raises:
+        ValueError: If ``status`` is present but is not ACTIVE or INACTIVE.
+    """
+    raw = rule_data.get("status")
+    if raw is None:
+        return None
+    status = str(raw).strip().upper()
+    if status not in _VALID_RULE_STATUSES:
+        raise ValueError(
+            f"Invalid policy rule: unsupported 'status' value {raw!r}. "
+            f"Set 'status' to one of: {', '.join(_VALID_RULE_STATUSES)}, or omit it."
+        )
+    return status
+
+
+def _status_value(rule: Any) -> Optional[str]:
+    """Return a rule's status as a plain string (the SDK uses a ``LifecycleStatus`` enum)."""
+    status = getattr(rule, "status", None)
+    return getattr(status, "value", status)
+
+
+def _status_mismatch(rule: Any, requested: Optional[str], rule_id: Optional[str], reason: str = "") -> Any:
+    """Return ``rule`` unchanged, or a dict copy carrying a ``warning`` if its status isn't ``requested``.
+
+    The warning is how the tools avoid silently returning a rule whose status
+    differs from what the caller asked for.
+    """
+    actual = _status_value(rule)
+    if requested is None or actual == requested:
+        return rule
+    fix_tool = "activate_policy_rule" if requested == "ACTIVE" else "deactivate_policy_rule"
+    rid = rule_id or getattr(rule, "id", None) or "<rule_id>"
+    message = f"Requested status {requested} but the rule is {actual}."
+    if reason:
+        message += f" {reason}"
+    message += f" Call {fix_tool}(policy_id, rule_id={rid!r}) to set it."
+    logger.warning(message)
+    result = to_jsonable(rule)
+    result["warning"] = message
+    return result
 
 
 @mcp.tool()
@@ -514,21 +590,70 @@ async def create_policy_rule(ctx: Context, policy_id: str, rule_data: Dict[str, 
     Parameters:
         policy_id (str, required): The ID of the policy.
         rule_data (dict, required): The rule configuration containing:
+            - type (str, required): The rule type. It must match the parent
+              policy's type. Valid values: ACCESS_POLICY, DEVICE_SIGNAL_COLLECTION,
+              ENTITY_RISK, IDP_DISCOVERY, MFA_ENROLL, PASSWORD, POST_AUTH_SESSION,
+              PROFILE_ENROLLMENT, SIGN_ON. Policy type -> rule type: OKTA_SIGN_ON ->
+              SIGN_ON; every other policy type uses the same name (PASSWORD ->
+              PASSWORD, ACCESS_POLICY -> ACCESS_POLICY, ...). Use get_policy() to
+              check the parent policy's type. Case-insensitive.
             - name (str, required): Rule name
             - priority (int, optional): Priority of the rule
-            - status (str, optional): ACTIVE or INACTIVE
+            - status (str, optional): ACTIVE (default) or INACTIVE.
+              Case-insensitive. Okta ignores ``status`` in the request body,
+              so INACTIVE is applied by creating the rule with
+              ``activate=false``.
             - conditions (dict, optional): Rule conditions
-            - actions (dict, optional): Rule actions
+            - actions (dict, required for most types): Rule actions; the shape
+              depends on ``type``
+
+    Examples:
+        PASSWORD rule (for a PASSWORD policy)::
+
+            {
+                "type": "PASSWORD",
+                "name": "Allow self-service reset",
+                "actions": {
+                    "passwordChange": {"access": "ALLOW"},
+                    "selfServicePasswordReset": {"access": "ALLOW"},
+                    "selfServiceUnlock": {"access": "DENY"},
+                },
+            }
+
+        SIGN_ON rule (for an OKTA_SIGN_ON policy)::
+
+            {
+                "type": "SIGN_ON",
+                "name": "Require MFA",
+                "actions": {"signon": {"access": "ALLOW", "requireFactor": True, "factorPromptMode": "ALWAYS"}},
+            }
+
+        ACCESS_POLICY rule (for an ACCESS_POLICY / app sign-on policy)::
+
+            {
+                "type": "ACCESS_POLICY",
+                "name": "Password plus another factor",
+                "actions": {
+                    "appSignOn": {"access": "ALLOW", "verificationMethod": {"type": "ASSURANCE", "factorMode": "2FA"}}
+                },
+            }
 
     Returns:
-        Dict containing the created rule details.
+        Dict containing the created rule details, or an ``error`` key on
+        failure (including a missing or invalid ``type`` or ``status``). If
+        the created rule's status differs from the requested one, the rule is
+        returned with a ``warning`` key explaining the mismatch.
     """
     manager = ctx.request_context.lifespan_context.okta_auth_manager
     okta_client = await get_okta_client(manager)
 
     try:
         policy_rule = _build_policy_rule_model(rule_data)
-        rule, _, err = await okta_client.create_policy_rule(policy_id, policy_rule)
+        requested = _requested_status(rule_data)
+        if requested == "INACTIVE":
+            rule, _, err = await okta_client.create_policy_rule(policy_id, policy_rule, activate=False)
+        else:
+            rule, _, err = await okta_client.create_policy_rule(policy_id, policy_rule)
 
         if err:
             logger.error(f"Error creating policy rule: {err}")
@@ -541,7 +666,7 @@ async def create_policy_rule(ctx: Context, policy_id: str, rule_data: Dict[str, 
                 "Use list_policy_rules(policy_id=...) to confirm and retrieve the new rule.",
             )
 
-        return rule
+        return _status_mismatch(rule, requested, getattr(rule, "id", None))
 
     except Exception as e:
         logger.error(f"Exception creating policy rule: {e}")
@@ -557,19 +682,48 @@ async def update_policy_rule(
 ) -> Optional[Dict[str, Any]]:
     """Update an existing policy rule.
 
+    This is a full replace (HTTP PUT), not a partial patch: send the complete
+    rule. Fields left out are reset to Okta's defaults. Retrieve the current
+    rule with get_policy_rule() first and modify that.
+
     Parameters:
         policy_id (str, required): The ID of the policy.
         rule_id (str, required): The ID of the rule to update.
-        rule_data (dict, required): The updated rule configuration.
+        rule_data (dict, required): The complete rule configuration, in the
+            same shape as create_policy_rule:
+            - type (str, required): The rule type; must match the existing
+              rule and the parent policy's type. Valid values: ACCESS_POLICY,
+              DEVICE_SIGNAL_COLLECTION, ENTITY_RISK, IDP_DISCOVERY, MFA_ENROLL,
+              PASSWORD, POST_AUTH_SESSION, PROFILE_ENROLLMENT, SIGN_ON
+              (OKTA_SIGN_ON policies use SIGN_ON). Case-insensitive.
+            - name (str, required): Rule name
+            - priority (int, optional): Priority of the rule
+            - status (str, optional): ACTIVE or INACTIVE. Case-insensitive.
+              If omitted, the rule keeps its current status. Okta ignores
+              ``status`` in the replace body, so when it differs from the
+              rule's status after the replace, this tool activates or
+              deactivates the rule and returns the re-fetched result.
+              Deactivating asks the user for confirmation first, exactly like
+              deactivate_policy_rule; if confirmation isn't given, the rule is
+              still replaced but keeps its current status, and a ``warning``
+              says so.
+            - conditions (dict, optional): Rule conditions
+            - actions (dict, required for most types): Rule actions
+            See create_policy_rule for PASSWORD, SIGN_ON and ACCESS_POLICY
+            examples.
 
     Returns:
-        Dict containing the updated rule details.
+        Dict containing the updated rule details, or an ``error`` key on
+        failure (including a missing or invalid ``type`` or ``status``). If
+        the rule was replaced but its status could not be set as requested,
+        the rule is returned with a ``warning`` key explaining the mismatch.
     """
     manager = ctx.request_context.lifespan_context.okta_auth_manager
     okta_client = await get_okta_client(manager)
 
     try:
         policy_rule = _build_policy_rule_model(rule_data)
+        requested = _requested_status(rule_data)
         rule, _, err = await okta_client.replace_policy_rule(policy_id, rule_id, policy_rule)
 
         if err:
@@ -583,7 +737,48 @@ async def update_policy_rule(
                 "Re-fetch with get_policy_rule() to confirm the current state.",
             )
 
-        return rule
+        if requested is None or _status_value(rule) == requested:
+            return rule
+
+        # The replace succeeded but left the status unchanged; apply it with
+        # the lifecycle call. Deactivating goes through the same confirmation
+        # as the deactivate_policy_rule tool, so update_policy_rule can't be
+        # used to deactivate a rule without it.
+        if requested == "INACTIVE":
+            outcome = await elicit_or_fallback(
+                ctx,
+                message=DEACTIVATE_POLICY_RULE.format(rule_id=rule_id, policy_id=policy_id),
+                schema=DeactivateConfirmation,
+                auto_confirm_on_fallback=True,
+            )
+            if not outcome.confirmed:
+                logger.info(f"Deactivation after replace not confirmed for rule {rule_id} in policy {policy_id}")
+                return _status_mismatch(
+                    rule, requested, rule_id, "The rule was replaced, but deactivation was not confirmed."
+                )
+            lifecycle = okta_client.deactivate_policy_rule
+        else:
+            lifecycle = okta_client.activate_policy_rule
+        logger.info(f"Setting rule {rule_id} in policy {policy_id} to {requested} after replace")
+        lifecycle_err = (await lifecycle(policy_id, rule_id))[-1]
+        if lifecycle_err:
+            logger.error(f"Error setting status {requested} on policy rule {rule_id}: {lifecycle_err}")
+            return _status_mismatch(
+                rule, requested, rule_id, f"The rule was replaced, but changing its status failed: {lifecycle_err}."
+            )
+
+        refreshed, _, get_err = await okta_client.get_policy_rule(policy_id, rule_id)
+        if get_err or refreshed is None:
+            logger.warning(f"Could not re-fetch rule {rule_id} after setting status: {get_err}")
+            result = to_jsonable(rule)
+            result["status"] = requested
+            result["warning"] = (
+                f"Status was set to {requested}, but re-reading the rule failed, so the other fields are "
+                "from the replace response. Use get_policy_rule() to confirm."
+            )
+            return result
+
+        return _status_mismatch(refreshed, requested, rule_id)
 
     except Exception as e:
         logger.error(f"Exception updating policy rule: {e}")
