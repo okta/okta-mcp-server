@@ -1719,3 +1719,58 @@ class TestSdkValidationErrorSafeguard:
         result = await list_device_assurance_policies(ctx=ctx_no_elicitation)
 
         assert "could not deserialize" in result["error"]
+
+
+class TestAdvancedPostureChecksDocstringContracts:
+    """Guard the LLM-facing docstring guidance added.
+
+    The write guard is enforced in code, but the LLM decides whether to call a tool from its
+    docstring. Without this guidance it reads "Replace (fully update) an existing Device
+    Assurance Policy", attempts the call, and only discovers the refusal at runtime. These
+    tests fail loudly if a refactor removes that guidance.
+    """
+
+    def test_replace_summary_line_states_the_exception(self):
+        """The first line must not promise an unconditional replace."""
+        doc = replace_device_assurance_policy.__doc__ or ""
+        summary = doc.split("\n\n")[0]
+        assert "Advanced Posture Checks" in summary, (
+            "replace_ summary line no longer mentions the Advanced Posture Checks exception — "
+            "an LLM reading only the summary will attempt a call that is always refused"
+        )
+
+    def test_replace_docstring_has_not_supported_block_before_mandatory_block(self):
+        """The limitation must appear before the response-format instructions."""
+        doc = replace_device_assurance_policy.__doc__ or ""
+        not_supported = doc.find("NOT SUPPORTED")
+        mandatory = doc.find("MANDATORY RESPONSE FORMAT")
+        assert not_supported != -1, "replace_ docstring lost its NOT SUPPORTED block"
+        assert mandatory != -1
+        assert not_supported < mandatory, (
+            "the NOT SUPPORTED block must precede MANDATORY RESPONSE FORMAT so the LLM sees "
+            "the refusal condition before the formatting rules"
+        )
+
+    def test_replace_docstring_tells_llm_to_check_first_and_not_retry(self):
+        doc = replace_device_assurance_policy.__doc__ or ""
+        assert "get_device_assurance_policy" in doc, (
+            "replace_ docstring must tell the LLM to check the policy before calling"
+        )
+        assert "replacement_performed" in doc, (
+            "replace_ docstring must name the response key that signals no change was made"
+        )
+        assert "Admin Console" in doc
+
+    def test_create_docstring_rejects_posture_checks_up_front(self):
+        doc = create_device_assurance_policy.__doc__ or ""
+        assert "NOT SUPPORTED" in doc
+        assert "devicePostureChecks" in doc
+        assert "Admin Console" in doc
+
+    def test_get_docstring_explains_the_advisory_field(self):
+        """get_ is the detection path, so it must explain what the advisory means."""
+        doc = get_device_assurance_policy.__doc__ or ""
+        assert "advanced_posture_checks" in doc, (
+            "get_ docstring must name the advisory field it returns, so the LLM recognises it"
+        )
+        assert "CANNOT be modified" in doc or "cannot be modified" in doc

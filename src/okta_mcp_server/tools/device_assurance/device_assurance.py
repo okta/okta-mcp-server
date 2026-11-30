@@ -652,6 +652,14 @@ async def get_device_assurance_policy(
     encryption requirements, biometric lock settings, jailbreak/root
     detection, and any other compliance checks configured in the policy.
 
+    Advanced Posture Checks: if the response contains an ``advanced_posture_checks`` field,
+    this policy uses Okta's Advanced Posture Checks (``devicePostureChecks``). They are
+    readable here but CANNOT be modified through this server —
+    replace_device_assurance_policy will refuse to run on the policy, because a full
+    replacement would permanently remove them. If the user wants to change such a policy,
+    tell them to use the Okta Admin Console (Security → Device Assurance) instead of
+    attempting a replace.
+
     IMPORTANT — name-to-ID resolution: This tool requires a policy ID, not a
     name. If the user refers to a policy by name, you MUST call
     list_device_assurance_policies() first to get a FRESH, current list before
@@ -722,6 +730,14 @@ async def create_device_assurance_policy(
     ctx: Context, policy_data: Dict[str, Any], user_stated_os_version: Optional[str] = None
 ) -> Optional[Dict[str, Any]]:
     """Create a new Device Assurance Policy.
+
+    *** NOT SUPPORTED — ADVANCED POSTURE CHECKS ***
+        ``devicePostureChecks`` cannot be set through this tool and will be rejected.
+        If the user asks for Advanced Posture Checks (e.g. a CrowdStrike Zero Trust
+        Assessment score or any other third-party posture signal), create the policy with
+        the standard attributes below and tell the user to add the posture checks in the
+        Okta Admin Console (Security → Device Assurance). Do NOT retry with
+        ``devicePostureChecks`` included.
 
     *** MANDATORY — OS VERSION ***
         If the policy requires a minimum OS version:
@@ -839,7 +855,23 @@ async def replace_device_assurance_policy(
     ctx: Context, device_assurance_id: str, policy_data: Dict[str, Any],
     user_stated_os_version: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Replace (fully update) an existing Device Assurance Policy.
+    """Replace (fully update) an existing Device Assurance Policy, EXCEPT policies that use
+    Advanced Posture Checks.
+
+    *** NOT SUPPORTED — POLICIES USING ADVANCED POSTURE CHECKS ***
+        This tool performs a FULL replacement and cannot include a policy's
+        ``devicePostureChecks`` configuration in the request, so completing the operation
+        would PERMANENTLY REMOVE it. This tool therefore REFUSES to run against any policy
+        that has Advanced Posture Checks configured, and makes no change.
+
+        a. Before calling, check the policy with get_device_assurance_policy. If the
+           response contains ``devicePostureChecks`` or an ``advanced_posture_checks``
+           field, do NOT call this tool.
+        b. If this tool returns an error with ``"replacement_performed": false``, the policy
+           was NOT modified. Do NOT retry — the result will be identical.
+        c. In either case, tell the user that this policy uses Advanced Posture Checks and
+           must be modified in the Okta Admin Console (Security → Device Assurance).
+        d. NEVER include ``devicePostureChecks`` in policy_data — it will be rejected.
 
     *** MANDATORY RESPONSE FORMAT — YOU MUST FOLLOW THIS EVERY TIME ***
         This tool ALWAYS returns ``"before"``, ``"after"``, and ``"changes"``
