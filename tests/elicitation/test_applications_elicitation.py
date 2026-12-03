@@ -14,11 +14,9 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from okta_mcp_server.tools.applications.applications import (
-    confirm_delete_application,
     deactivate_application,
     delete_application,
 )
-
 
 APP_ID = "0oa1234567890ABCDEF"
 
@@ -84,64 +82,68 @@ class TestDeleteApplicationElicitation:
 # ---------------------------------------------------------------------------
 
 class TestDeleteApplicationFallback:
-    """Tests for delete_application when the client does NOT support elicitation.
+    """delete_application when the client does NOT support elicitation.
 
-    Pre-elicitation behaviour: the tool returns a payload directing the LLM
-    to call ``confirm_delete_application`` (the legacy two-tool flow).
+    This previously returned a payload directing the model to call
+    ``confirm_delete_application`` with ``confirmation="DELETE"``. That string
+    was ordinary model-generated tool input, so the model could satisfy it
+    without a human — and could call the confirm tool directly, with no prior
+    ``delete_application`` call at all. Both the deferral and the confirm tool
+    have been removed; the operation must now be refused outright.
     """
 
     @pytest.mark.asyncio
-    async def test_returns_confirmation_with_confirm_tool(self, ctx_no_elicitation):
-        result = await delete_application(ctx=ctx_no_elicitation, app_id=APP_ID)
-
-        payload = result[0]
-        assert payload["confirmation_required"] is True
-        assert payload["tool_to_use"] == "confirm_delete_application"
-        assert APP_ID in payload["message"]
-        assert "confirm_delete_application" in payload["message"]
-
-    @pytest.mark.asyncio
-    async def test_exception_returns_confirmation_with_confirm_tool(self, ctx_elicit_exception):
-        result = await delete_application(ctx=ctx_elicit_exception, app_id=APP_ID)
-
-        payload = result[0]
-        assert payload["confirmation_required"] is True
-        assert payload["tool_to_use"] == "confirm_delete_application"
-
-
-# ---------------------------------------------------------------------------
-# confirm_delete_application — deprecated legacy flow
-# ---------------------------------------------------------------------------
-
-class TestConfirmDeleteApplicationDeprecated:
-    """Tests for the deprecated confirm_delete_application tool."""
-
-    @pytest.mark.asyncio
     @patch("okta_mcp_server.tools.applications.applications.get_okta_client")
-    async def test_correct_confirmation_deletes(self, mock_get_client, ctx_elicit_accept_true, mock_okta_client):
+    async def test_fallback_refuses_and_does_not_call_okta(
+        self, mock_get_client, ctx_no_elicitation, mock_okta_client
+    ):
         mock_get_client.return_value = mock_okta_client
 
-        result = await confirm_delete_application(ctx=ctx_elicit_accept_true, app_id=APP_ID, confirmation="DELETE")
+        result = await delete_application(ctx=ctx_no_elicitation, app_id=APP_ID)
 
-        mock_okta_client.delete_application.assert_awaited_once_with(APP_ID)
-        assert "deleted successfully" in result[0]["message"]
-
-    @pytest.mark.asyncio
-    async def test_incorrect_confirmation_cancels(self, ctx_elicit_accept_true):
-        result = await confirm_delete_application(ctx=ctx_elicit_accept_true, app_id=APP_ID, confirmation="wrong")
-
-        assert "cancelled" in result[0]["error"].lower()
+        mock_okta_client.delete_application.assert_not_awaited()
+        assert result[0]["performed"] is False
+        assert result[0]["confirmation_unavailable"] is True
+        assert result[0]["tool"] == "delete_application"
 
     @pytest.mark.asyncio
     @patch("okta_mcp_server.tools.applications.applications.get_okta_client")
-    async def test_okta_api_error(self, mock_get_client, ctx_elicit_accept_true):
-        client = AsyncMock()
-        client.delete_application.return_value = (None, "API Error")
-        mock_get_client.return_value = client
+    async def test_exception_fallback_refuses_and_does_not_call_okta(
+        self, mock_get_client, ctx_elicit_exception, mock_okta_client
+    ):
+        mock_get_client.return_value = mock_okta_client
 
-        result = await confirm_delete_application(ctx=ctx_elicit_accept_true, app_id=APP_ID, confirmation="DELETE")
+        result = await delete_application(ctx=ctx_elicit_exception, app_id=APP_ID)
 
-        assert "error" in result[0]
+        mock_okta_client.delete_application.assert_not_awaited()
+        assert result[0]["performed"] is False
+
+    @pytest.mark.asyncio
+    async def test_refusal_does_not_name_a_confirm_tool(self, ctx_no_elicitation):
+        """Nothing in the refusal may point the model at an approval path it
+        can populate itself."""
+        result = await delete_application(ctx=ctx_no_elicitation, app_id=APP_ID)
+
+        assert "tool_to_use" not in result[0]
+        assert "confirm_delete_application" not in str(result[0])
+
+
+# ---------------------------------------------------------------------------
+# Legacy confirm tools must no longer exist
+# ---------------------------------------------------------------------------
+
+class TestLegacyConfirmToolRemoved:
+    """``confirm_delete_application`` was a model-satisfiable destructive sink."""
+
+    def test_confirm_delete_application_is_gone(self):
+        from okta_mcp_server.tools.applications import applications
+
+        assert not hasattr(applications, "confirm_delete_application")
+
+    def test_confirm_delete_application_is_not_in_the_scope_registry(self):
+        from okta_mcp_server.utils.scope_registry import TOOL_SCOPE_REGISTRY
+
+        assert "confirm_delete_application" not in TOOL_SCOPE_REGISTRY
 
 
 # ---------------------------------------------------------------------------
@@ -205,28 +207,33 @@ class TestDeactivateApplicationElicitation:
 # ---------------------------------------------------------------------------
 
 class TestDeactivateApplicationFallback:
-    """Tests for deactivate_application when the client does NOT support elicitation.
+    """deactivate_application when the client does NOT support elicitation.
 
-    Pre-elicitation behaviour: the operation proceeds directly without
-    confirmation (auto_confirm_on_fallback=True).
+    This previously deactivated the app without asking anyone. It
+    must now refuse without reaching the Okta API.
     """
 
     @pytest.mark.asyncio
     @patch("okta_mcp_server.tools.applications.applications.get_okta_client")
-    async def test_fallback_auto_confirms(self, mock_get_client, ctx_no_elicitation, mock_okta_client):
+    async def test_fallback_refuses_and_does_not_call_okta(
+        self, mock_get_client, ctx_no_elicitation, mock_okta_client
+    ):
         mock_get_client.return_value = mock_okta_client
 
         result = await deactivate_application(ctx=ctx_no_elicitation, app_id=APP_ID)
 
-        mock_okta_client.deactivate_application.assert_awaited_once_with(APP_ID)
-        assert "deactivated successfully" in result[0]["message"]
+        mock_okta_client.deactivate_application.assert_not_awaited()
+        assert result[0]["performed"] is False
+        assert result[0]["tool"] == "deactivate_application"
 
     @pytest.mark.asyncio
     @patch("okta_mcp_server.tools.applications.applications.get_okta_client")
-    async def test_exception_fallback_auto_confirms(self, mock_get_client, ctx_elicit_exception, mock_okta_client):
+    async def test_exception_fallback_refuses_and_does_not_call_okta(
+        self, mock_get_client, ctx_elicit_exception, mock_okta_client
+    ):
         mock_get_client.return_value = mock_okta_client
 
         result = await deactivate_application(ctx=ctx_elicit_exception, app_id=APP_ID)
 
-        mock_okta_client.deactivate_application.assert_awaited_once_with(APP_ID)
-        assert "deactivated successfully" in result[0]["message"]
+        mock_okta_client.deactivate_application.assert_not_awaited()
+        assert result[0]["performed"] is False

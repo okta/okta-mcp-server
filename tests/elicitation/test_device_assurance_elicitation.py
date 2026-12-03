@@ -15,7 +15,6 @@ import pytest
 
 from okta_mcp_server.tools.device_assurance.device_assurance import delete_device_assurance_policy
 
-
 DEVICE_ASSURANCE_ID = "da01234567890ABCDE"
 
 
@@ -93,32 +92,37 @@ class TestDeleteDeviceAssurancePolicyElicitation:
 # ===================================================================
 
 class TestDeleteDeviceAssurancePolicyFallback:
-    """Tests for delete_device_assurance_policy when the client does NOT support elicitation.
+    """delete_device_assurance_policy when the client does NOT support elicitation.
 
-    Pre-elicitation behaviour: the operation proceeds directly without
-    confirmation because there was never a separate confirm tool for device assurance policies.
+    This previously deleted the policy without asking anyone. It
+    must now refuse without reaching the Okta API.
     """
 
     @pytest.mark.asyncio
     @patch("okta_mcp_server.tools.device_assurance.device_assurance.get_okta_client")
-    async def test_fallback_proceeds_with_deletion(self, mock_get_client, ctx_no_elicitation, mock_okta_client):
+    async def test_fallback_refuses_and_does_not_call_okta(
+        self, mock_get_client, ctx_no_elicitation, mock_okta_client
+    ):
         mock_get_client.return_value = mock_okta_client
 
         result = await delete_device_assurance_policy(
             ctx=ctx_no_elicitation, device_assurance_id=DEVICE_ASSURANCE_ID
         )
 
-        mock_okta_client.delete_device_assurance_policy.assert_awaited_once_with(DEVICE_ASSURANCE_ID)
-        assert result["success"] is True
+        mock_okta_client.delete_device_assurance_policy.assert_not_awaited()
+        assert result["performed"] is False
+        assert result["tool"] == "delete_device_assurance_policy"
 
     @pytest.mark.asyncio
     @patch("okta_mcp_server.tools.device_assurance.device_assurance.get_okta_client")
-    async def test_exception_fallback_proceeds_with_deletion(self, mock_get_client, ctx_elicit_exception, mock_okta_client):
+    async def test_exception_fallback_refuses_and_does_not_call_okta(
+        self, mock_get_client, ctx_elicit_exception, mock_okta_client
+    ):
         mock_get_client.return_value = mock_okta_client
 
         result = await delete_device_assurance_policy(
             ctx=ctx_elicit_exception, device_assurance_id=DEVICE_ASSURANCE_ID
         )
 
-        mock_okta_client.delete_device_assurance_policy.assert_awaited_once_with(DEVICE_ASSURANCE_ID)
-        assert result["success"] is True
+        mock_okta_client.delete_device_assurance_policy.assert_not_awaited()
+        assert result["performed"] is False

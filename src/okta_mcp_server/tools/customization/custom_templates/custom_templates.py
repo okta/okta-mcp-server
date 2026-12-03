@@ -71,15 +71,19 @@ from okta_mcp_server.utils.messages import (
     DELETE_ALL_EMAIL_CUSTOMIZATIONS,
     DELETE_EMAIL_CUSTOMIZATION,
 )
-from okta_mcp_server.utils.pagination import build_query_params, create_paginated_response, extract_after_cursor, paginate_all_results
+from okta_mcp_server.utils.pagination import (
+    create_paginated_response,
+    extract_after_cursor,
+    paginate_all_results,
+)
 from okta_mcp_server.utils.scope_guard import require_scopes
 from okta_mcp_server.utils.serialization import json_response, none_body_error
 from okta_mcp_server.utils.validation import validate_ids
 
-
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
+
 
 def _serialize(obj) -> Any:
     """Recursively serialise SDK v3 models and lists to plain Python types.
@@ -669,7 +673,11 @@ async def delete_email_customization(
             template_name=template_name,
         ),
         DeleteConfirmation,
+        tool_name="delete_email_customization",
+        resource=customization_id,
     )
+    if outcome.refused:
+        return outcome.fallback_response
     if not outcome.confirmed:
         logger.info(f"Delete customization {customization_id} cancelled for template '{template_name}' on brand: {brand_id}")
         return {"success": False, "message": "Delete email customization cancelled."}
@@ -725,7 +733,11 @@ async def delete_all_email_customizations(
             brand_id=brand_id,
         ),
         DeleteConfirmation,
+        tool_name="delete_all_email_customizations",
+        resource=f"{brand_id}/{template_name}",
     )
+    if outcome.refused:
+        return outcome.fallback_response
     if not outcome.confirmed:
         logger.info(f"Delete all customizations cancelled for template '{template_name}' on brand: {brand_id}")
         return {"success": False, "message": "Delete all email customizations cancelled."}

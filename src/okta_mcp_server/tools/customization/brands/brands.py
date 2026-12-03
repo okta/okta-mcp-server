@@ -36,10 +36,10 @@ from okta_mcp_server.utils.scope_guard import require_scopes
 from okta_mcp_server.utils.serialization import json_response, none_body_error
 from okta_mcp_server.utils.validation import validate_ids
 
-
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
+
 
 def _build_default_app(default_app_dict: Dict[str, Any]) -> DefaultApp:
     """Convert a user-supplied dict into a ``DefaultApp`` model.
@@ -432,16 +432,11 @@ async def delete_brand(
         ctx=ctx,
         message=DELETE_BRAND.format(brand_id=brand_id),
         schema=DeleteConfirmation,
-        fallback_payload={
-            "confirmation_required": True,
-            "message": (
-                f"Deletion of brand {brand_id} requires explicit confirmation. "
-                f"Please confirm that you want to permanently delete this brand."
-            ),
-        },
+        tool_name="delete_brand",
+        resource=brand_id,
     )
 
-    if not outcome.used_elicitation:
+    if outcome.refused:
         return outcome.fallback_response
 
     if not outcome.confirmed:

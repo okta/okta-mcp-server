@@ -235,26 +235,15 @@ async def delete_group(group_id: str, ctx: Context = None) -> list:
     """
     logger.warning(f"Deletion requested for group {group_id}")
 
-    fallback_payload = {
-        "confirmation_required": True,
-        "message": (
-            f"To confirm deletion of group {group_id}, please call the "
-            f"'confirm_delete_group' tool with group_id='{group_id}' and "
-            f"confirmation='DELETE'."
-        ),
-        "group_id": group_id,
-        "tool_to_use": "confirm_delete_group",
-    }
-
     outcome = await elicit_or_fallback(
         ctx,
         message=DELETE_GROUP.format(group_id=group_id),
         schema=DeleteConfirmation,
-        fallback_payload=fallback_payload,
+        tool_name="delete_group",
+        resource=group_id,
     )
 
-    if not outcome.used_elicitation:
-        logger.info(f"Elicitation unavailable for group {group_id} — returning fallback confirmation prompt")
+    if outcome.refused:
         return [outcome.fallback_response]
 
     if not outcome.confirmed:
@@ -279,54 +268,6 @@ async def delete_group(group_id: str, ctx: Context = None) -> list:
     except Exception as e:
         logger.error(f"Exception while deleting group {group_id}: {type(e).__name__}: {e}")
         return [{"error": f"Exception: {e}"}]
-
-
-@mcp.tool()
-@require_scopes("okta.groups.manage", error_return_type="list")
-@validate_ids("group_id")
-@json_response
-async def confirm_delete_group(group_id: str, confirmation: str, ctx: Context = None) -> list:
-    """Confirm and execute group deletion after receiving confirmation.
-
-    .. deprecated::
-        This tool exists for backward compatibility with clients that do not
-        support MCP elicitation.  New clients should rely on the built-in
-        elicitation prompt in ``delete_group`` instead.
-
-    This function MUST ONLY be called after the human user has explicitly typed 'DELETE' as confirmation.
-    NEVER call this function automatically after delete_group.
-
-    Parameters:
-        group_id (str, required): The ID of the group to delete.
-        confirmation (str, required): Must be 'DELETE' to confirm deletion.
-
-    Returns:
-        List containing the result of the deletion operation.
-    """
-    logger.info(f"Processing deletion confirmation for group {group_id} (deprecated flow)")
-
-    if confirmation != "DELETE":
-        logger.warning(f"Group deletion cancelled for {group_id} - incorrect confirmation")
-        return [{"error": "Deletion cancelled. Confirmation 'DELETE' was not provided correctly."}]
-
-    manager = ctx.request_context.lifespan_context.okta_auth_manager
-
-    try:
-        client = await get_okta_client(manager)
-        logger.debug(f"Calling Okta API to delete group {group_id}")
-
-        result = await client.delete_group(group_id)
-        err = result[-1]
-
-        if err:
-            logger.error(f"Okta API error while deleting group {group_id}: {err}")
-            return [{"error": str(err)}]
-
-        logger.info(f"Successfully deleted group: {group_id}")
-        return [{"message": f"Group {group_id} deleted successfully"}]
-    except Exception as e:
-        logger.error(f"Exception while deleting group {group_id}: {type(e).__name__}: {e}")
-        return [{"error": str(e)}]
 
 
 @mcp.tool()

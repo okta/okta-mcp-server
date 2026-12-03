@@ -30,11 +30,18 @@ Validation status values: NOT_STARTED | POLLING | VERIFIED | ERROR | DELETED
 DNS record fields        : recordType | fqdn | verificationValue
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict
 
 from loguru import logger
 from mcp.server.fastmcp import Context
 from okta.models.email_domain import EmailDomain
+
+# ---------------------------------------------------------------------------
+# Patch EmailDomainDNSRecordType to accept case-insensitive values.
+# Okta's API returns lowercase record types (e.g. "cname") but the SDK enum
+# only defines uppercase members ("CNAME", "TXT").
+# ---------------------------------------------------------------------------
+from okta.models.email_domain_dns_record_type import EmailDomainDNSRecordType as _DNSRecordType
 from okta.models.update_email_domain import UpdateEmailDomain
 
 from okta_mcp_server.server import mcp
@@ -45,13 +52,6 @@ from okta_mcp_server.utils.pagination import extract_after_cursor
 from okta_mcp_server.utils.scope_guard import require_scopes
 from okta_mcp_server.utils.serialization import json_response, none_body_error
 from okta_mcp_server.utils.validation import validate_ids
-
-# ---------------------------------------------------------------------------
-# Patch EmailDomainDNSRecordType to accept case-insensitive values.
-# Okta's API returns lowercase record types (e.g. "cname") but the SDK enum
-# only defines uppercase members ("CNAME", "TXT").
-# ---------------------------------------------------------------------------
-from okta.models.email_domain_dns_record_type import EmailDomainDNSRecordType as _DNSRecordType  # noqa: E402
 
 for _member in list(_DNSRecordType):
     _lower = _member.value.lower()
@@ -439,7 +439,12 @@ async def delete_email_domain(
             email_domain_id=email_domain_id,
         ),
         DeleteConfirmation,
+        tool_name="delete_email_domain",
+        resource=email_domain_id,
     )
+
+    if confirmation.refused:
+        return confirmation.fallback_response
 
     if not confirmation or not confirmation.confirmed:
         logger.info(f"Deletion of email domain {email_domain_id!r} cancelled by user")
