@@ -569,6 +569,7 @@ The Okta Open Source MCP Server provides the following tools for LLMs to interac
 | `delete_deactivated_user`       | Permanently delete a deactivated user (prompts for confirmation) | - `Delete the deactivated user john.doe@company.com` <br> - `Remove former employee Jane Smith permanently` <br> - `Clean up old contractor accounts`         |
 | `get_user_profile_attributes`   | Retrieve all supported user profile attributes          | - `What user profile fields are available?` <br> - `Show me all the custom attributes we can set` <br> - `List the standard Okta user attributes`             |
 | `list_user_groups`              | List all groups that a specific user is a member of     | - `What groups is john.doe@company.com in?` <br> - `Show me all group memberships for user ID 00u1234567890` <br> - `Which teams does Jane Smith belong to?` |
+| `list_user_devices`             | List all devices enrolled by a specific user            | - `What devices does john.doe@company.com have enrolled?` <br> - `Show me the laptops and phones registered to user ID 00u1234567890` <br> - `Which devices is Jane Smith using?` |
 
 ### Groups
 
@@ -780,7 +781,7 @@ The Okta Open Source MCP Server uses a **scope-based tool loading** mechanism to
 
 | Scope | Tools Unlocked |
 | ----- | -------------- |
-| `okta.users.read` | `list_users`, `get_user`, `get_user_profile_attributes`, `list_user_groups` |
+| `okta.users.read` | `list_users`, `get_user`, `get_user_profile_attributes`, `list_user_groups`, `list_user_devices` |
 | `okta.users.manage` | `create_user`, `update_user`, `deactivate_user`, `delete_deactivated_user` |
 | `okta.groups.read` | `list_groups`, `get_group`, `list_group_users`, `list_group_apps` |
 | `okta.groups.manage` | `create_group`, `update_group`, `delete_group`, `add_user_to_group`, `remove_user_from_group` |
