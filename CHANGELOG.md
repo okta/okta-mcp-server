@@ -1,10 +1,12 @@
 # Changelog
 All notable changes to this project will be documented in this file.
 
-## v1.1.8
+## Unreleased
 
 ### Added
 - **`list_user_devices` tool** lists every device enrolled by a user via `GET /api/v1/users/{userId}/devices`. It requires only `okta.users.read`, the same scope as `list_user_groups`, so no new scope is needed. The endpoint is not paginated, matching the groups endpoint.
+
+## v1.1.8
 
 ### Fixed
 - **Device Assurance tools now work with Advanced Posture Checks**. For any org with at least one Device Assurance Policy using Okta's Advanced Posture Checks feature, **all five** Device Assurance tools were unusable. The Okta SDK types `DevicePostureChecks.include` as `List[StrictStr]` while the API returns `List[dict]` (e.g. `{"variableName": "crowdstrike_zta_score", "operator": "GTE", "value": "70"}`) — the SDK's own field description already documents it as "an array of key value pairs", so the generated type contradicts the documented contract.
