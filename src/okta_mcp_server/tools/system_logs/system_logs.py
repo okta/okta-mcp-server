@@ -6,7 +6,7 @@
 # See the License for the specific language governing permissions and limitations under the License.
 
 import re
-from typing import Optional
+from typing import Any, Optional
 
 from loguru import logger
 from mcp.server.fastmcp import Context
@@ -33,6 +33,288 @@ try:
     logger.debug("Applied userBehaviors type workaround for LogSecurityContext (SDK v3.1.0 bug)")
 except Exception as _patch_err:
     logger.warning(f"Could not apply userBehaviors workaround: {_patch_err}")
+
+
+# ---------------------------------------------------------------------------
+# Runtime guidance for DENY investigations
+# ---------------------------------------------------------------------------
+#
+# All LLM-facing guidance text lives in module-level constants so that a future
+# deliverable can add a constant and call site without restructuring anything.
+
+#: Maximum number of distinct denying rules named in the guidance text, so a
+#: ``fetch_all=True`` sweep over thousands of DENY events cannot bloat the
+#: response.
+_MAX_RULES_IN_GUIDANCE = 10
+
+#: Step the calling model MUST take to learn what a denying rule actually
+#: required. Deliberately guidance-only: ``TOOL_SCOPE_REGISTRY`` maps each tool
+#: to a single scope string and ``prune_tools_by_scope`` deletes any tool whose
+#: scope is not granted, so adding ``okta.policies.read`` here would remove
+#: these log tools outright for an org holding only ``okta.logs.read``.
+_DENY_RULE_NEXT_STEP_GUIDANCE = (
+    "NEXT STEP (REQUIRED): a DENY event records only THAT a rule denied, never WHAT the rule "
+    "required. Do NOT guess the cause from the event. For each denying rule listed above call "
+    "get_policy_rule(policy_id=<policyId>, rule_id=<policyRuleId>) to read its actual conditions, "
+    "or list_policy_rules(policy_id=<policyId>) when only the policy ID is known. If those tools "
+    "are not available to you (they need the okta.policies.read scope and are removed at startup "
+    "when it is not granted), report the rule name, ID and priority shown above and tell the user "
+    "to open that rule in the Okta Admin Console — do NOT claim you cannot proceed, and do NOT "
+    "speculate about IP restrictions, device trust or geo-fencing as if they were confirmed."
+)
+
+#: Emitted when DENY events were returned but no rule identity could be recovered.
+_DENY_RULE_UNKNOWN_GUIDANCE = (
+    "The denying policy rule could not be determined from these events: the expected "
+    "debugContext.debugData keys (policyId / policyRuleId / policyRuleName) were absent. Do NOT "
+    "invent or infer a rule ID. Tell the user the rule identity is not present in the log event "
+    "and that the denial must be traced in the Okta Admin Console, or via list_policies / "
+    "list_policy_rules if those tools are available to you."
+)
+
+#: Caveat on the source's stability — Okta documents debugData as a debugging
+#: aid whose key names and values may change between releases.
+_DENY_RULE_SOURCE_CAVEAT = (
+    "Rule identity is read from debugContext.debugData, which Okta documents as a troubleshooting "
+    "aid rather than a stable data contract — key names and values may change between releases. "
+    "Treat a missing field as 'not reported by this event', never as a meaningful negative."
+)
+
+#: How to read policyRulePriority and what a catch-all DENY means.
+_POLICY_RULE_PRIORITY_GUIDANCE = (
+    "READING policyRulePriority: policy rules are evaluated in priority order, a LOWER number is "
+    "evaluated EARLIER, and the FIRST matching rule wins. A rule whose priority is the highest "
+    "number in its policy is typically the catch-all/default rule (the exact value is "
+    "org-specific — confirm with list_policy_rules(policy_id=...), do not assume any particular "
+    "number). A DENY from a catch-all rule means NO PERMISSIVE RULE MATCHED: the sign-in fell "
+    "through every rule that would have allowed access, NOT that a specific rule examined this "
+    "user and rejected them. The remediation differs: a catch-all denial means an allow rule is "
+    "missing or its conditions are too narrow, whereas a denial from a specific earlier rule means "
+    "one of that rule's conditions failed. State which of the two it was; do not conflate them."
+)
+
+
+def _add_guidance(result: dict, text: str) -> None:
+    """Append ``text`` to ``result["guidance"]``, creating the list on first use.
+
+    ``guidance`` is a list of strings so that additional advisories (e.g. a future
+    platform-specific device-posture advisory) can be appended without changing
+    the response shape. ``result["reminder"]`` is deliberately untouched by this
+    helper.
+    """
+    if not text:
+        return
+    bucket = result.get("guidance")
+    if not isinstance(bucket, list):
+        bucket = []
+        result["guidance"] = bucket
+    if text not in bucket:
+        bucket.append(text)
+
+
+def _as_mapping(value: Any) -> dict:
+    """Return ``value`` if it is a dict, else an empty dict. Never raises."""
+    return value if isinstance(value, dict) else {}
+
+
+def _extract_denying_rule(evt: Any) -> Optional[dict]:
+    """Best-effort extraction of the denying policy rule's identity from one log event.
+
+    Returns a dict with any of ``policy_id`` / ``rule_id`` / ``rule_name`` /
+    ``rule_priority`` / ``policy_type`` that could be recovered, or ``None`` when
+    nothing identifiable is present. Never raises, never fabricates an ID, and
+    every key is treated as optional — Okta documents ``debugContext.debugData``
+    as a debugging aid whose key names may change between SDK releases
+    (see ``okta/models/log_debug_context.py`` class docstring).
+
+    IMPORTANT — do NOT re-implement this on top of the SDK's ``to_dict()``.
+    ``LogDebugContext.to_dict()`` explicitly excludes ``debug_data`` and
+    ``LogTarget.to_dict()`` excludes all of its own fields, so both return ``{}``.
+    This helper therefore reads SDK *model attributes* (or plain dicts in tests).
+    The same applies at the serialization boundary: ``utils.serialization.to_jsonable``
+    only preserves ``debugData`` because it tries ``model_dump`` BEFORE ``to_dict()``.
+    Reordering those two branches would silently delete this data source — guarded by
+    ``tests/test_system_logs.py::TestSerializationRegressionGuard``.
+    """
+    if evt is None:
+        return None
+
+    # --- Primary source: debugContext.debugData -----------------------------
+    if isinstance(evt, dict):
+        debug_context = evt.get("debug_context") or evt.get("debugContext")
+    else:
+        debug_context = getattr(evt, "debug_context", None) or getattr(evt, "debugContext", None)
+
+    if isinstance(debug_context, dict):
+        debug_data = debug_context.get("debug_data") or debug_context.get("debugData")
+    elif debug_context is not None:
+        debug_data = getattr(debug_context, "debug_data", None) or getattr(debug_context, "debugData", None)
+    else:
+        debug_data = None
+
+    debug_data = _as_mapping(debug_data)
+
+    rule = {
+        "policy_id": debug_data.get("policyId"),
+        "rule_id": debug_data.get("policyRuleId"),
+        "rule_name": debug_data.get("policyRuleName"),
+        # NOTE: arrives as a STRING on real events (e.g. '99'), not an int.
+        # Never call int() on it — it is unvalidated, undocumented input.
+        "rule_priority": debug_data.get("policyRulePriority"),
+        "policy_type": debug_data.get("policyType"),
+    }
+
+    # --- Defensive fallback: a target[] entry of type PolicyRule ------------
+    # Unverified against a live org; harmless dead code if target[] never
+    # carries a PolicyRule entry, and the only safety net if debugData keys
+    # are ever renamed upstream.
+    if not rule["rule_id"] or not rule["rule_name"]:
+        targets = evt.get("target") if isinstance(evt, dict) else getattr(evt, "target", None)
+        if isinstance(targets, (list, tuple)):
+            for tgt in targets:
+                if isinstance(tgt, dict):
+                    tgt_type = tgt.get("type")
+                    tgt_id = tgt.get("id")
+                    tgt_name = tgt.get("display_name") or tgt.get("displayName")
+                else:
+                    tgt_type = getattr(tgt, "type", None)
+                    tgt_id = getattr(tgt, "id", None)
+                    tgt_name = getattr(tgt, "display_name", None) or getattr(tgt, "displayName", None)
+                if tgt_type != "PolicyRule":
+                    continue
+                if not rule["rule_id"] and tgt_id:
+                    rule["rule_id"] = tgt_id
+                if not rule["rule_name"] and tgt_name:
+                    rule["rule_name"] = tgt_name
+                break
+
+    identified = {k: v for k, v in rule.items() if v not in (None, "")}
+    if not identified:
+        return None
+    # Only a policy_type / priority with no rule or policy identity is not an
+    # identification — refuse to report it as one rather than emit a half-answer.
+    if not any(identified.get(k) for k in ("policy_id", "rule_id", "rule_name")):
+        return None
+    return identified
+
+
+def _collect_denying_rules(events: Any) -> list[dict]:
+    """Return distinct denying-rule identities across ``events``, order-preserving.
+
+    Capped at :data:`_MAX_RULES_IN_GUIDANCE` entries. Never raises on malformed input.
+    """
+    if not isinstance(events, (list, tuple)):
+        return []
+    rules: list[dict] = []
+    seen: set = set()
+    for evt in events:
+        try:
+            rule = _extract_denying_rule(evt)
+        except Exception as exc:  # guidance must never fail a log query
+            logger.debug(f"_extract_denying_rule failed on one event: {type(exc).__name__}: {exc}")
+            continue
+        if not rule:
+            continue
+        key = (rule.get("policy_id"), rule.get("rule_id"), rule.get("rule_name"))
+        if key in seen:
+            continue
+        seen.add(key)
+        rules.append(rule)
+        if len(rules) >= _MAX_RULES_IN_GUIDANCE:
+            break
+    return rules
+
+
+def _describe_denying_rule(rule: dict) -> str:
+    """One-line human/LLM-readable description of a single denying rule identity."""
+    name = rule.get("rule_name") or "(rule name not reported)"
+    parts = [f"rule '{name}'"]
+    if rule.get("rule_id"):
+        parts.append(f"policyRuleId={rule['rule_id']}")
+    if rule.get("policy_id"):
+        parts.append(f"policyId={rule['policy_id']}")
+    if rule.get("rule_priority") is not None:
+        # Kept as the raw value (string on real events) — never coerced.
+        parts.append(f"policyRulePriority={rule['rule_priority']}")
+    if rule.get("policy_type"):
+        parts.append(f"policyType={rule['policy_type']}")
+    return ", ".join(parts)
+
+
+def _build_deny_rule_guidance(rules: list[dict]) -> list[str]:
+    """Build the guidance strings for a set of recovered rule identities.
+
+    Returns the unknown-identity advisory when ``rules`` is empty, so a DENY query
+    whose events carry no recoverable identity still tells the model what to do
+    instead of leaving it to invent an answer.
+    """
+    if not rules:
+        return [_DENY_RULE_UNKNOWN_GUIDANCE, _POLICY_RULE_PRIORITY_GUIDANCE]
+    listed = "; ".join(_describe_denying_rule(r) for r in rules)
+    header = (
+        f"DENY events were denied by the following policy rule(s) "
+        f"({len(rules)} distinct, capped at {_MAX_RULES_IN_GUIDANCE}): {listed}."
+    )
+    return [
+        header,
+        _DENY_RULE_NEXT_STEP_GUIDANCE,
+        _POLICY_RULE_PRIORITY_GUIDANCE,
+        _DENY_RULE_SOURCE_CAVEAT,
+    ]
+
+
+def _filter_targets_deny(filter_str: Optional[str]) -> bool:
+    """True when the filter explicitly selects ``outcome.result eq "DENY"``.
+
+    Uses the same precise regex as :func:`_add_failure_deny_reminder` so that a
+    DENY substring elsewhere in the filter (e.g. inside an ``eventType`` name)
+    does not trigger DENY-specific guidance.
+    """
+    return bool(re.search(r'outcome\.result\s+eq\s+["\']DENY["\']', filter_str or "", re.IGNORECASE))
+
+
+def _add_failure_deny_reminder(result: dict, filter_str: Optional[str] = None) -> None:
+    """Mutate result in-place: add a reminder when only FAILURE or only DENY was queried.
+
+    Uses precise regex matching on outcome.result values to avoid false positives
+    when DENY/FAILURE appear in unrelated parts of the filter (e.g. eventType names).
+
+    The ``result["reminder"]`` wording and shape are a behavioural contract;
+    additional advice belongs in ``result["guidance"]`` via :func:`_add_guidance`.
+    """
+    filter_str = filter_str or ""
+    has_failure = bool(re.search(r'outcome\.result\s+eq\s+["\']FAILURE["\']', filter_str, re.IGNORECASE))
+    has_deny = _filter_targets_deny(filter_str)
+    if has_failure and not has_deny:
+        result["reminder"] = (
+            "FAILURE results fetched. You MUST NOW make a second separate call: "
+            "get_logs(filter='outcome.result eq \"DENY\"', fetch_all=True, since=..., until=...) "
+            "— policy-blocked sign-ins are a completely separate outcome and will NOT appear "
+            "in FAILURE results. Skipping this call is a bug."
+        )
+    elif has_deny and not has_failure:
+        result["reminder"] = (
+            "DENY results fetched. You MUST NOW make a second separate call: "
+            "get_logs(filter='outcome.result eq \"FAILURE\"', fetch_all=True, since=..., until=...) "
+            "— authentication failures are a completely separate outcome and will NOT appear "
+            "in DENY results. Skipping this call is a bug."
+        )
+
+
+def _add_deny_rule_guidance(result: dict, filter_str: Optional[str]) -> None:
+    """Mutate result in-place: attach guidance when the query targeted DENY.
+
+    No-op for any query that did not explicitly ask for ``outcome.result eq "DENY"``.
+    Also attaches the recovered identities under ``result["denying_rules"]`` so the
+    model has structured data as well as prose.
+    """
+    if not _filter_targets_deny(filter_str):
+        return
+    rules = _collect_denying_rules(result.get("items"))
+    if rules:
+        result["denying_rules"] = rules
+    for text in _build_deny_rule_guidance(rules):
+        _add_guidance(result, text)
 
 
 @mcp.tool()
@@ -82,6 +364,37 @@ async def get_logs(
         This applies to ALL prompts about: failed logins, sign-in issues, login problems,
         why a user can't log in, authentication errors, access denied, denied sign-ins,
         denied access, blocked logins, sign-in failures, access issues, etc.
+
+    CRITICAL — interpreting a DENY event (you MUST follow this):
+        A DENY event records only THAT a policy rule denied access. It NEVER records WHAT
+        that rule required. Do NOT guess the cause and do NOT present "IP restriction",
+        "device trust" or "geo-fencing" as the reason unless you have actually read the rule.
+        For DENY queries this tool surfaces the denying rule's identity in:
+          - denying_rules: a list of {policy_id, rule_id, rule_name, rule_priority, policy_type},
+            each key present only when the event reported it
+          - guidance: the required next steps, in plain text
+        You MUST then call get_policy_rule(policy_id=<policy_id>, rule_id=<rule_id>) — or
+        list_policy_rules(policy_id=<policy_id>) when only the policy ID is known — to read the
+        rule's real conditions before stating a root cause. Those policy tools require the
+        okta.policies.read scope and are removed at startup when it is not granted; if they are
+        unavailable, report the rule name/ID/priority you were given and point the user at that
+        rule in the Admin Console. Never claim you cannot proceed.
+        The identity comes from debugContext.debugData, which Okta documents as a troubleshooting
+        aid rather than a stable data contract. If a field is absent, say it was not reported by
+        the event — NEVER invent or infer a rule ID, and never read a missing field as a negative.
+
+    CRITICAL — policyRulePriority and catch-all rules:
+        Policy rules are evaluated in priority order, a LOWER policyRulePriority number is
+        evaluated EARLIER, and the FIRST matching rule wins. A rule whose priority is the highest
+        number in its policy is typically the catch-all/default rule — the exact value is
+        org-specific, so confirm it with list_policy_rules(policy_id=...) rather than assuming
+        any particular number.
+        A DENY from a catch-all rule means NO PERMISSIVE RULE MATCHED: the sign-in fell through
+        every rule that would have allowed access. It does NOT mean a specific rule examined this
+        user and rejected them. The remediation differs — a catch-all denial means an allow rule
+        is missing or its conditions are too narrow, whereas a denial from a specific earlier rule
+        means one of that rule's conditions failed. Always tell the user which of the two it was.
+        Note policyRulePriority arrives as a string on real events (e.g. "99"); compare it as text.
 
     CRITICAL — MFA challenge queries:
         When the user asks about MFA challenges, MFA prompts, step-up auth, or authentication
@@ -144,6 +457,14 @@ async def get_logs(
         - pagination_info: Additional pagination metadata (when fetch_all=True)
             NOTE: fetch_all is capped at 50 pages (5,000 entries). If stopped_early=True,
             advise the user to narrow their time window or use a more specific filter.
+        - reminder: Present when only FAILURE or only DENY was queried — names the second
+            call you MUST still make.
+        - denying_rules: Present only for DENY queries where a rule identity was recoverable.
+            List of dicts with any of policy_id / rule_id / rule_name / rule_priority /
+            policy_type. Capped at 10 distinct rules. Absent keys were not reported by the event.
+        - guidance: Present only for DENY queries. List of instruction strings you MUST follow,
+            including the mandate to call get_policy_rule for the rule's real requirements and
+            how to read policyRulePriority / catch-all denials.
         - error: If present, relay this error message directly to the user. Do NOT treat
             an error response as "no results found" — always read and report the error text.
     """
@@ -224,29 +545,10 @@ async def get_logs(
             )
         return None
 
-    def _add_failure_deny_reminder(result: dict) -> None:
-        """Mutate result in-place: add a reminder when only FAILURE or only DENY was queried.
-
-        Uses precise regex matching on outcome.result values to avoid false positives
-        when DENY/FAILURE appear in unrelated parts of the filter (e.g. eventType names).
-        """
-        filter_str = filter or ""
-        has_failure = bool(re.search(r'outcome\.result\s+eq\s+["\']FAILURE["\']', filter_str, re.IGNORECASE))
-        has_deny = bool(re.search(r'outcome\.result\s+eq\s+["\']DENY["\']', filter_str, re.IGNORECASE))
-        if has_failure and not has_deny:
-            result["reminder"] = (
-                "FAILURE results fetched. You MUST NOW make a second separate call: "
-                "get_logs(filter='outcome.result eq \"DENY\"', fetch_all=True, since=..., until=...) "
-                "— policy-blocked sign-ins are a completely separate outcome and will NOT appear "
-                "in FAILURE results. Skipping this call is a bug."
-            )
-        elif has_deny and not has_failure:
-            result["reminder"] = (
-                "DENY results fetched. You MUST NOW make a second separate call: "
-                "get_logs(filter='outcome.result eq \"FAILURE\"', fetch_all=True, since=..., until=...) "
-                "— authentication failures are a completely separate outcome and will NOT appear "
-                "in DENY results. Skipping this call is a bug."
-            )
+    def _add_log_guidance(result: dict) -> None:
+        """Attach the reminder plus the DENY-rule guidance to ``result``."""
+        _add_failure_deny_reminder(result, filter)
+        _add_deny_rule_guidance(result, filter)
 
     try:
         client = await get_okta_client(manager)
@@ -281,7 +583,7 @@ async def get_logs(
                     )
                 }
             result = create_paginated_response([], response, fetch_all)
-            _add_failure_deny_reminder(result)
+            _add_log_guidance(result)
             return result
 
         log_count = len(logs)
@@ -312,12 +614,12 @@ async def get_logs(
                 f"Successfully retrieved {len(all_logs)} log entries across {pagination_info['pages_fetched']} pages"
             )
             result = create_paginated_response(all_logs, response, fetch_all_used=True, pagination_info=pagination_info)
-            _add_failure_deny_reminder(result)
+            _add_log_guidance(result)
             return result
         else:
             logger.info(f"Successfully retrieved {log_count} system log entries")
             result = create_paginated_response(logs, response, fetch_all_used=fetch_all)
-            _add_failure_deny_reminder(result)
+            _add_log_guidance(result)
             return result
 
     except Exception as e:

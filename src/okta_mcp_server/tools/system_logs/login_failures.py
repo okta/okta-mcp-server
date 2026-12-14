@@ -18,6 +18,14 @@ from loguru import logger
 from mcp.server.fastmcp import Context
 
 from okta_mcp_server.server import mcp
+
+# Shared DENY-rule guidance — imported rather than
+# duplicated so get_logs and get_login_failures stay in lockstep.
+from okta_mcp_server.tools.system_logs.system_logs import (
+    _build_deny_rule_guidance,
+    _collect_denying_rules,
+    _describe_denying_rule,
+)
 from okta_mcp_server.utils.client import get_okta_client
 from okta_mcp_server.utils.pagination import (
     build_query_params,
@@ -147,6 +155,36 @@ async def get_login_failures(
 
     A single get_logs call only returns ONE of these. This tool returns BOTH.
 
+    CRITICAL — interpreting a DENY event (you MUST follow this):
+        A DENY event records only THAT a policy rule denied access. It NEVER records WHAT that
+        rule required. Do NOT guess the cause and do NOT present "IP restriction", "device trust"
+        or "geo-fencing" as the reason unless you have actually read the rule.
+        This tool surfaces the denying rule's identity in denials.denying_rules — a list of
+        {policy_id, rule_id, rule_name, rule_priority, policy_type}, each key present only when
+        the event reported it — and the required next steps in the top-level guidance list.
+        You MUST then call get_policy_rule(policy_id=<policy_id>, rule_id=<rule_id>) — or
+        list_policy_rules(policy_id=<policy_id>) when only the policy ID is known — to read the
+        rule's real conditions before stating a root cause. Those policy tools require the
+        okta.policies.read scope and are removed at startup when it is not granted; if they are
+        unavailable, report the rule name/ID/priority you were given and point the user at that
+        rule in the Okta Admin Console. Never claim you cannot proceed.
+        The identity comes from debugContext.debugData, which Okta documents as a troubleshooting
+        aid rather than a stable data contract. If a field is absent, say it was not reported by
+        the event — NEVER invent or infer a rule ID, and never read a missing field as a negative.
+
+    CRITICAL — policyRulePriority and catch-all rules:
+        Policy rules are evaluated in priority order, a LOWER policyRulePriority number is
+        evaluated EARLIER, and the FIRST matching rule wins. A rule whose priority is the highest
+        number in its policy is typically the catch-all/default rule — the exact value is
+        org-specific, so confirm it with list_policy_rules(policy_id=...) rather than assuming
+        any particular number.
+        A DENY from a catch-all rule means NO PERMISSIVE RULE MATCHED: the sign-in fell through
+        every rule that would have allowed access. It does NOT mean a specific rule examined this
+        user and rejected them. The remediation differs — a catch-all denial means an allow rule
+        is missing or its conditions are too narrow, whereas a denial from a specific earlier rule
+        means one of that rule's conditions failed. Always tell the user which of the two it was.
+        Note policyRulePriority arrives as a string on real events (e.g. "99"); compare it as text.
+
     Parameters:
         since (str, optional): Start of time window (ISO 8601). Defaults to 24 hours ago.
         until (str, optional): End of time window (ISO 8601). Defaults to now.
@@ -166,7 +204,13 @@ async def get_login_failures(
             - other_events: Other DENY events
             - total: Total DENY event count
             - pagination: Pagination metadata
-        - summary: Human-readable summary with counts
+            - denying_rules: Present when a rule identity was recoverable. List of dicts with
+                any of policy_id / rule_id / rule_name / rule_priority / policy_type, capped at
+                10 distinct rules. Absent keys were not reported by the event.
+        - guidance: Present when DENY events were returned. List of instruction strings you MUST
+            follow, including the mandate to call get_policy_rule for the rule's real requirements
+            and how to read policyRulePriority / catch-all denials.
+        - summary: Human-readable summary with counts, naming the denying rule(s) when known
         - time_window: The since/until range used
     """
     logger.info("Investigating login failures (FAILURE + DENY)")
@@ -237,6 +281,21 @@ async def get_login_failures(
     else:
         summary = "Found: " + "; ".join(summary_parts) + "."
 
+    # Identify the denying policy rule(s) behind the DENY events and
+    # instruct the caller to fetch each rule's real requirements itself.
+    denying_rules = _collect_denying_rules(deny_events)
+    deny_guidance = _build_deny_rule_guidance(denying_rules) if deny_events else []
+    if denying_rules:
+        summary += " Denied by: " + "; ".join(_describe_denying_rule(r) for r in denying_rules) + "."
+        summary += (
+            " A DENY event does not record what the rule required — call get_policy_rule for each "
+            "rule above before stating a root cause."
+        )
+    elif deny_events:
+        summary += (
+            " The denying policy rule could not be determined from these events — do not infer one."
+        )
+
     # Check for stopped_early in either query
     warnings = []
     if failure_pagination.get("stopped_early"):
@@ -266,6 +325,13 @@ async def get_login_failures(
         "summary": summary,
         "time_window": {"since": since, "until": until},
     }
+
+    # Attach the rule identities inside the denials bucket (where the DENY events
+    # themselves live) and the instruction text at the top level alongside summary.
+    if denying_rules:
+        result["denials"]["denying_rules"] = denying_rules
+    if deny_guidance:
+        result["guidance"] = deny_guidance
 
     if warnings:
         result["warnings"] = warnings
