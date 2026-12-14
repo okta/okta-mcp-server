@@ -164,3 +164,125 @@ class TestListUserGroups:
 
             client.list_user_groups.assert_called_once_with("jdoe@example.com")
             assert result == []
+
+
+def _make_device_mock(device_id: str, display_name: str, platform: str):
+    """Build a fake UserDevice whose to_dict() is what @json_response will surface."""
+    device_dict = {
+        "id": device_id,
+        "resourceDisplayName": {"value": display_name, "sensitive": False},
+        "status": "ACTIVE",
+        "profile": {"platform": platform},
+    }
+    user_device = MagicMock()
+    user_device.to_dict.return_value = {
+        "created": "2026-12-01T14:07:29.000Z",
+        "deviceUserId": f"lnk-{device_id}",
+        "device": device_dict,
+    }
+    return user_device
+
+
+class TestListUserDevices:
+    """Tests for list_user_devices tool."""
+
+    @pytest.mark.asyncio
+    @patch("okta_mcp_server.tools.user_resources.user_resources.get_okta_client")
+    async def test_returns_devices_for_user(self, mock_get_client):
+        """A valid user_id should return the devices enrolled by the user, JSON-serialized."""
+        from okta_mcp_server.tools.user_resources.user_resources import list_user_devices
+
+        client = AsyncMock()
+        devices = [
+            _make_device_mock("guo0000000001", "NOAMNISSAN-PF44", "WINDOWS"),
+            _make_device_mock("guo0000000002", "Pixel 9", "ANDROID"),
+        ]
+        client.list_user_devices.return_value = (devices, MagicMock(), None)
+        mock_get_client.return_value = client
+
+        result = await list_user_devices(user_id=USER_ID, ctx=_make_ctx())
+
+        client.list_user_devices.assert_called_once_with(USER_ID)
+        assert len(result) == 2
+        assert result[0]["device"]["id"] == "guo0000000001"
+        assert result[0]["device"]["profile"]["platform"] == "WINDOWS"
+        assert result[1]["device"]["resourceDisplayName"]["value"] == "Pixel 9"
+
+    @pytest.mark.asyncio
+    async def test_result_is_json_serializable(self):
+        """The tool's @json_response decorator must hand back plain JSON-native data,
+        never raw Okta SDK model objects (see AGENTS.md and issue #14 / #90)."""
+        import json
+
+        from okta_mcp_server.tools.user_resources.user_resources import list_user_devices
+
+        with patch("okta_mcp_server.tools.user_resources.user_resources.get_okta_client") as mock_get_client:
+            client = AsyncMock()
+            client.list_user_devices.return_value = (
+                [_make_device_mock("guo0000000001", "NOAMNISSAN-PF44", "WINDOWS")],
+                MagicMock(),
+                None,
+            )
+            mock_get_client.return_value = client
+
+            result = await list_user_devices(user_id=USER_ID, ctx=_make_ctx())
+
+            json.dumps(result)  # must not raise
+
+    @pytest.mark.asyncio
+    @patch("okta_mcp_server.tools.user_resources.user_resources.get_okta_client")
+    async def test_returns_empty_list_when_user_has_no_devices(self, mock_get_client):
+        """A user with no enrolled devices should return an empty list."""
+        from okta_mcp_server.tools.user_resources.user_resources import list_user_devices
+
+        client = AsyncMock()
+        client.list_user_devices.return_value = ([], MagicMock(), None)
+        mock_get_client.return_value = client
+
+        result = await list_user_devices(user_id=USER_ID, ctx=_make_ctx())
+
+        assert result == []
+
+    @pytest.mark.asyncio
+    @patch("okta_mcp_server.tools.user_resources.user_resources.get_okta_client")
+    async def test_returns_empty_list_when_api_returns_none(self, mock_get_client):
+        """A None devices response should return an empty list."""
+        from okta_mcp_server.tools.user_resources.user_resources import list_user_devices
+
+        client = AsyncMock()
+        client.list_user_devices.return_value = (None, MagicMock(), None)
+        mock_get_client.return_value = client
+
+        result = await list_user_devices(user_id=USER_ID, ctx=_make_ctx())
+
+        assert result == []
+
+    @pytest.mark.asyncio
+    @patch("okta_mcp_server.tools.user_resources.user_resources.get_okta_client")
+    async def test_okta_api_error_is_surfaced(self, mock_get_client):
+        """An Okta API error should be returned as a structured error entry in the list."""
+        from okta_mcp_server.tools.user_resources.user_resources import list_user_devices
+
+        client = AsyncMock()
+        client.list_user_devices.return_value = (None, None, "Error: user not found")
+        mock_get_client.return_value = client
+
+        result = await list_user_devices(user_id=USER_ID, ctx=_make_ctx())
+
+        assert len(result) == 1
+        assert "error" in result[0]
+        assert "user not found" in result[0]["error"]
+
+    @pytest.mark.asyncio
+    @patch("okta_mcp_server.tools.user_resources.user_resources.get_okta_client")
+    async def test_exception_is_returned_as_error_entry(self, mock_get_client):
+        """An unexpected exception should be returned as an exception entry, not raised."""
+        from okta_mcp_server.tools.user_resources.user_resources import list_user_devices
+
+        client = AsyncMock()
+        client.list_user_devices.side_effect = RuntimeError("connection reset")
+        mock_get_client.return_value = client
+
+        result = await list_user_devices(user_id=USER_ID, ctx=_make_ctx())
+
+        assert result == [{"exception": "connection reset"}]

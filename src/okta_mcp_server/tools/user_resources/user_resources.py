@@ -58,3 +58,50 @@ async def list_user_groups(user_id: str, ctx: Context = None) -> list:
     except Exception as e:
         logger.error(f"Exception while listing groups for user {user_id}: {type(e).__name__}: {e}")
         return [{"exception": str(e)}]
+
+
+@mcp.tool()
+@require_scopes("okta.users.read", error_return_type="list")
+@validate_ids("user_id")
+@json_response
+async def list_user_devices(user_id: str, ctx: Context = None) -> list:
+    """List all devices enrolled by a user.
+
+    This tool retrieves every device enrolled by the specified user, such as
+    laptops, phones, and tablets registered through Okta Verify or Okta FastPass.
+    To list all devices registered to the org, use the Devices API instead.
+
+    Note: the underlying Okta API returns the user's full device list in a
+    single response and does not support pagination for this endpoint.
+
+    Parameters:
+        user_id (str, required): The ID, login, or login shortname of the user.
+
+    Returns:
+        List of device objects enrolled by the user. Each entry includes the
+        device details (platform, display name, status) and the creation time.
+    """
+    logger.info(f"Listing devices for user: {user_id}")
+
+    manager = ctx.request_context.lifespan_context.okta_auth_manager
+
+    try:
+        client = await get_okta_client(manager)
+        logger.debug(f"Calling Okta API to list devices for user {user_id}")
+
+        devices, _, err = await client.list_user_devices(user_id)
+
+        if err:
+            logger.error(f"Okta API error while listing devices for user {user_id}: {err}")
+            return [{"error": str(err)}]
+
+        if not devices:
+            logger.info(f"No devices found for user {user_id}")
+            return []
+
+        logger.info(f"Successfully retrieved {len(devices)} devices for user {user_id}")
+        return devices
+
+    except Exception as e:
+        logger.error(f"Exception while listing devices for user {user_id}: {type(e).__name__}: {e}")
+        return [{"exception": str(e)}]

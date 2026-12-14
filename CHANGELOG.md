@@ -1,6 +1,11 @@
 # Changelog
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+### Added
+- **`list_user_devices` tool** lists every device enrolled by a user via `GET /api/v1/users/{userId}/devices`. It requires only `okta.users.read`, the same scope as `list_user_groups`, so no new scope is needed. The endpoint is not paginated, matching the groups endpoint.
+
 ## v1.1.8
 
 ### Fixed
