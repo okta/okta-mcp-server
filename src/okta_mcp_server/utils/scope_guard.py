@@ -201,6 +201,69 @@ def require_scopes(*required_scopes: str, error_return_type: str = "dict"):
 
 
 # ---------------------------------------------------------------------------
+# Startup annotation
+# ---------------------------------------------------------------------------
+
+def apply_tool_annotations(server: Any) -> int:
+    """Publish MCP Tool Annotations on every registered tool.
+
+    Sets ``readOnlyHint`` and ``destructiveHint`` so a client can apply its own
+    confirmation policy before dispatching a call.  See
+    ``okta_mcp_server.utils.annotations`` for the classification rules and for
+    why annotations are defence in depth rather than a confirmation gate.
+
+    Called from the MCP lifespan **after** ``prune_tools_by_scope`` so pruned
+    tools are skipped, and after the tool modules and ``scope_stubs`` have been
+    imported in ``server.main()`` — every tool that will ever be registered
+    already exists by then.  A tool registered *later* would not be annotated.
+
+    Deliberately a separate pass rather than folded into the pruning loop:
+    pruning returns early when the configured scopes cannot be read, and
+    annotations should still be published in that case.
+
+    Uses the private ``_tool_manager`` for the same reason
+    :func:`prune_tools_by_scope` does — FastMCP exposes no public accessor for
+    registered tool objects.  ``Tool.annotations`` is writable and the change is
+    reflected in ``tools/list``.
+
+    Args:
+        server: The ``FastMCP`` instance.
+
+    Returns:
+        The number of tools annotated.
+    """
+    from okta_mcp_server.utils.annotations import annotations_for  # lazy — avoids import cycle
+    from okta_mcp_server.utils.scope_registry import TOOL_SCOPE_REGISTRY
+
+    annotated = 0
+    destructive: list[str] = []
+
+    # Broad catches below: publishing metadata must never block server startup.
+    try:
+        tools = server._tool_manager.list_tools()
+    except Exception as exc:
+        logger.warning(f"[annotations] Could not enumerate tools: {exc}")
+        return 0
+
+    for tool in tools:
+        try:
+            hints = annotations_for(tool.name, TOOL_SCOPE_REGISTRY.get(tool.name))
+            tool.annotations = hints
+            annotated += 1
+            if hints.destructiveHint:
+                destructive.append(tool.name)
+        except Exception as exc:
+            # One unannotatable tool must not stop the rest.
+            logger.warning(f"[annotations] Failed to annotate '{tool.name}': {exc}")
+
+    logger.info(
+        f"[annotations] Published MCP tool annotations on {annotated} tool(s); "
+        f"{len(destructive)} marked destructiveHint=true."
+    )
+    return annotated
+
+
+# ---------------------------------------------------------------------------
 # Startup pruning
 # ---------------------------------------------------------------------------
 

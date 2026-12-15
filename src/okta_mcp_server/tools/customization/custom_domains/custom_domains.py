@@ -26,7 +26,7 @@ Certificate types        : PEM
 """
 
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 from loguru import logger
 from mcp.server.fastmcp import Context
@@ -44,10 +44,10 @@ from okta_mcp_server.utils.scope_guard import require_scopes
 from okta_mcp_server.utils.serialization import json_response, none_body_error
 from okta_mcp_server.utils.validation import InvalidFilePathError, validate_file_path, validate_ids
 
-
 # ---------------------------------------------------------------------------
 # list_custom_domains
 # ---------------------------------------------------------------------------
+
 
 @mcp.tool()
 @require_scopes("okta.domains.read")
@@ -372,7 +372,12 @@ async def delete_custom_domain(
         ctx,
         DELETE_CUSTOM_DOMAIN.format(domain_id=domain_id),
         DeleteConfirmation,
+        tool_name="delete_custom_domain",
+        resource=domain_id,
     )
+
+    if confirmation.refused:
+        return confirmation.fallback_response
 
     if not confirmation or not confirmation.confirmed:
         logger.info(f"Deletion of custom domain {domain_id!r} cancelled by user")

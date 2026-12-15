@@ -77,6 +77,7 @@ except Exception as _patch_err:  # pragma: no cover - defensive; must never bloc
 # message when the LLM tries to put osVersion inside policy_data.
 # ---------------------------------------------------------------------------
 
+
 class _ScreenLockTypeInput(BaseModel):
     model_config = ConfigDict(extra="allow")
     include: Optional[List[str]] = None
@@ -201,7 +202,6 @@ class PolicyDataInput(BaseModel):
     def as_api_dict(self) -> Dict[str, Any]:
         """Return a plain dict of set (non-None) fields, ready for the Okta API."""
         return {k: v for k, v in self.model_dump().items() if v is not None}
-
 
 
 # Security-relevant attributes that can be configured per platform.
@@ -1095,8 +1095,12 @@ async def delete_device_assurance_policy(
         ctx,
         message=DELETE_DEVICE_ASSURANCE_POLICY.format(policy_id=device_assurance_id),
         schema=DeleteConfirmation,
-        auto_confirm_on_fallback=True,
+        tool_name="delete_device_assurance_policy",
+        resource=device_assurance_id,
     )
+
+    if outcome.refused:
+        return outcome.fallback_response
 
     if not outcome.confirmed:
         logger.info(f"Device assurance policy deletion cancelled for {device_assurance_id}")

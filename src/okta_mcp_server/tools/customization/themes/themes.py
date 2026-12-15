@@ -37,7 +37,7 @@ Notes:
 """
 
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from loguru import logger
 from mcp.server.fastmcp import Context
@@ -59,7 +59,6 @@ from okta_mcp_server.utils.messages import (
 from okta_mcp_server.utils.scope_guard import require_scopes
 from okta_mcp_server.utils.serialization import json_response, none_body_error
 from okta_mcp_server.utils.validation import InvalidFilePathError, validate_file_path, validate_ids
-
 
 # ---------------------------------------------------------------------------
 # Internal helpers
@@ -390,7 +389,12 @@ async def delete_brand_theme_logo(
         ctx,
         DELETE_THEME_LOGO.format(theme_id=theme_id),
         DeleteConfirmation,
+        tool_name="delete_brand_theme_logo",
+        resource=theme_id,
     )
+
+    if outcome.refused:
+        return outcome.fallback_response
 
     if not outcome or not outcome.confirmed:
         logger.info(f"Deletion of logo for theme {theme_id!r} cancelled by user")
@@ -512,7 +516,12 @@ async def delete_brand_theme_favicon(
         ctx,
         DELETE_THEME_FAVICON.format(theme_id=theme_id),
         DeleteConfirmation,
+        tool_name="delete_brand_theme_favicon",
+        resource=theme_id,
     )
+
+    if outcome.refused:
+        return outcome.fallback_response
 
     if not outcome or not outcome.confirmed:
         logger.info(f"Deletion of favicon for theme {theme_id!r} cancelled by user")
@@ -638,7 +647,12 @@ async def delete_brand_theme_background_image(
         ctx,
         DELETE_THEME_BACKGROUND_IMAGE.format(theme_id=theme_id),
         DeleteConfirmation,
+        tool_name="delete_brand_theme_background_image",
+        resource=theme_id,
     )
+
+    if outcome.refused:
+        return outcome.fallback_response
 
     if not outcome or not outcome.confirmed:
         logger.info(f"Deletion of background image for theme {theme_id!r} cancelled by user")

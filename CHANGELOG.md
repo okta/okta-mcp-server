@@ -1,6 +1,40 @@
 # Changelog
 All notable changes to this project will be documented in this file.
 
+## v1.1.9
+
+### Security
+Hardening for the indirect prompt injection reported via Bugcrowd, reaching the server's log-reading tools, plus the confirmation gaps that made a model consequential.
+
+Okta System Log entries record activity performed by third parties, including unauthenticated ones — a failed sign-in stores the caller's `User-Agent` and the username they attempted, verbatim. Those values were previously returned to the LLM formatted identically to fields the server itself authored, giving the model no way to tell them apart.
+
+- **Untrusted-content boundaries on log output.** `get_logs` and `get_login_failures` now wrap attacker-influenceable event fields in explicit `[UNTRUSTED_DATA]` … `[/UNTRUSTED_DATA]` markers, and attach a `_meta.untrusted_content` notice stating that delimited content is data and must never be treated as instructions. Covered fields include `client.userAgent.*`, `actor.alternateId`, `actor.displayName`, `outcome.reason`, `debugContext.debugData.*`, `target[].*`, `securityContext.*`, and `request.ipChain[].source`. Delimiter tokens occurring inside a value are neutralised before wrapping, so content cannot terminate its own boundary. New module: `utils/untrusted.py`.
+  - This is a mitigation, not a complete defence — prompt injection cannot be fully eliminated at the model boundary. The confirmation change below removes a bypass on those 8 tools.
+- **Confirmation fails closed.** Removed `auto_confirm_on_fallback`, which returned a confirmed outcome without asking anyone whenever the client did not advertise elicitation support — and which also triggered on `McpError` and on any exception, giving three separate paths to implicit consent. It affected 8 tools: `deactivate_user`, `delete_deactivated_user`, `delete_policy`, `deactivate_policy`, `delete_policy_rule`, `deactivate_policy_rule`, `delete_device_assurance_policy`, and `deactivate_application`. When confirmation cannot be obtained, these now return `{"performed": false, ...}` and make no Okta API call.
+- **Audit trail for confirmation decisions.** Every confirmation outcome is now recorded with the tool name, the target resource, whether the MCP elicitation protocol was used, and the decision itself — one of `approved`, `declined`, or `refused`. Fields are attached via `logger.bind`, so they are emitted as discrete JSON keys under the existing `serialize=True` log sinks rather than only as prose. Previously only a single `confirm=<bool>` line was logged, with no tool or target, making a confirmation decision impossible to attribute after the fact.
+- **Removed the legacy confirmation tools.** `confirm_delete_group` and `confirm_delete_application` were independent, model-visible tools whose only gate was a `confirmation="DELETE"` string argument. That value is ordinary model-generated tool input with no pending-request state, nonce, or expiry binding it to a resource, so the server could not establish that a human supplied it — and the model could call either tool **directly**, with no prior `delete_group` / `delete_application` call, and complete the deletion. Both tools are deleted and removed from `TOOL_SCOPE_REGISTRY`.
+  - The deferral path that routed to them is also gone. `delete_group`, `delete_application`, and `delete_brand` no longer return a payload naming a follow-up tool; on a client that cannot display a confirmation prompt they are **refused**, consistent with the other destructive tools. `delete_brand`'s payload named no companion tool at all, so its fallback was already a dead end.
+  - `elicit_or_fallback` no longer accepts `fallback_payload`, and the `deferred` audit decision has been removed — there is now exactly one outcome when confirmation cannot be obtained: refusal.
+  - **This is a breaking change.** `delete_group`, `delete_application`, and `delete_brand` cannot be completed on an MCP client that does not support the elicitation protocol. Previously they could be completed by relaying a confirmation string, which is the defect being fixed.
+- **MCP Tool Annotations published on every tool.** Each tool's `tools/list` definition now carries `readOnlyHint` and `destructiveHint`, giving an MCP client the metadata it needs to apply its own confirmation policy before dispatching a call. Previously the server published no behavioural metadata at all, so a client had no basis on which to distinguish a read from a deletion. Fixes [#112](https://github.com/okta/okta-mcp-server/issues/112). New module: `utils/annotations.py`.
+  - 47 `okta.*.read` tools are published `readOnlyHint=true, destructiveHint=false`; 41 write tools that delete, deactivate, remove, replace, or update are published `destructiveHint=true`; and 21 write tools that only add state (`create_*`, `activate_*`, `upload_*`, `verify_*`, `install_oin_app`, `send_test_email`, `upsert_custom_domain_certificate`) are published `destructiveHint=false`. A write is not automatically destructive — the SDK defines `destructiveHint` as "may perform destructive updates… if false, the tool performs only additive updates" — and marking routine creates destructive would weaken the signal for the operations that genuinely destroy state.
+  - `add_user_to_group` is published as destructive despite being additive in mechanics, because it grants the target group's application assignments and administrator roles.
+  - Both fields are set explicitly on every tool. `destructiveHint` defaults to **true** when omitted, so a read-only tool that left it unset would be treated as destructive by any client applying specification defaults.
+  - Annotations are applied centrally from `TOOL_SCOPE_REGISTRY` during startup, after scope pruning, so a tool cannot be added without one.
+  - **These are hints, not enforcement.** The MCP specification requires clients to treat tool annotations as untrusted and acting on them is optional, so this is a defence-in-depth signal rather than a replacement for the server-side confirmation above.
+
+### Improvements
+- Bumped the package version in `pyproject.toml` / `uv.lock` and the `Version` label in the `Dockerfile` to **1.1.9**.
+- Added `tests/test_untrusted.py` (21 tests), `tests/test_login_failures.py` (12 tests — this tool previously had no unit coverage at all), `tests/test_audit_log.py` (16 tests), and `tests/elicitation/test_customization_refusal.py` (22 tests, parametrised across the customization delete tools). Rewrote 16 existing tests that asserted the old auto-confirm behaviour so they now assert refusal **and** that the Okta SDK is never reached.
+- Added `tests/test_annotations.py` (181 tests, parametrised across every registered tool) covering the three classification groups, the explicit `destructiveHint=false` on read tools, and a completeness assertion that every tool in `tools/list` carries annotations — so a tool added later cannot ship unannotated.
+- Added `tests/test_mcp_client_regression.py` — end-to-end tests over a real MCP stdio session using a client that does not advertise elicitation support, i.e. the exact client class the removed bypass was written for. Skipped unless `OKTA_MCP_TEST_ORG_URL` and `OKTA_MCP_TEST_CLIENT_ID` are set.
+- Suite total: **649 → 896 tests**, all passing, with 100% statement and branch coverage of `utils/untrusted.py`, `utils/elicitation.py` and `utils/annotations.py`.
+
+### Documentation
+- Rewrote the README's confirmation section to cover the fail-closed behaviour.
+- Documented the published tool annotations and their classification in the README, including the caveat that honouring them is client-dependent.
+- Corrected the README scope matrix, which omitted `get_login_failures` under `okta.logs.read`.
+
 ## v1.1.8
 
 ### Fixed

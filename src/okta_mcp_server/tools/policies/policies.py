@@ -7,25 +7,28 @@
 
 from typing import Any, Dict, Optional
 
+import okta.models as okta_models
 from loguru import logger
 from mcp.server.fastmcp import Context
-
-import okta.models as okta_models
 
 from okta_mcp_server.server import mcp
 from okta_mcp_server.utils.client import get_okta_client
 from okta_mcp_server.utils.elicitation import DeactivateConfirmation, DeleteConfirmation, elicit_or_fallback
-from okta_mcp_server.utils.pagination import build_query_params, create_paginated_response, extract_after_cursor, paginate_all_results
 from okta_mcp_server.utils.messages import (
     DEACTIVATE_POLICY,
     DEACTIVATE_POLICY_RULE,
     DELETE_POLICY,
     DELETE_POLICY_RULE,
 )
+from okta_mcp_server.utils.pagination import (
+    build_query_params,
+    create_paginated_response,
+    extract_after_cursor,
+    paginate_all_results,
+)
 from okta_mcp_server.utils.scope_guard import require_scopes
 from okta_mcp_server.utils.serialization import json_response, none_body_error, to_jsonable
 from okta_mcp_server.utils.validation import validate_ids
-
 
 # Mapping from Okta policy rule type → typed SDK model class.
 # The base PolicyRule model silently drops type-specific fields like `actions` and
@@ -371,8 +374,12 @@ async def delete_policy(ctx: Context, policy_id: str) -> Dict[str, Any]:
         ctx,
         message=DELETE_POLICY.format(policy_id=policy_id),
         schema=DeleteConfirmation,
-        auto_confirm_on_fallback=True,
+        tool_name="delete_policy",
+        resource=policy_id,
     )
+
+    if outcome.refused:
+        return outcome.fallback_response
 
     if not outcome.confirmed:
         logger.info(f"Policy deletion cancelled for {policy_id}")
@@ -448,8 +455,12 @@ async def deactivate_policy(ctx: Context, policy_id: str) -> Dict[str, Any]:
         ctx,
         message=DEACTIVATE_POLICY.format(policy_id=policy_id),
         schema=DeactivateConfirmation,
-        auto_confirm_on_fallback=True,
+        tool_name="deactivate_policy",
+        resource=policy_id,
     )
+
+    if outcome.refused:
+        return outcome.fallback_response
 
     if not outcome.confirmed:
         logger.info(f"Policy deactivation cancelled for {policy_id}")
@@ -749,8 +760,17 @@ async def update_policy_rule(
                 ctx,
                 message=DEACTIVATE_POLICY_RULE.format(rule_id=rule_id, policy_id=policy_id),
                 schema=DeactivateConfirmation,
-                auto_confirm_on_fallback=True,
+                tool_name="update_policy_rule",
+                resource=f"{policy_id}/{rule_id}",
             )
+            if outcome.refused:
+                return _status_mismatch(
+                    rule,
+                    requested,
+                    rule_id,
+                    "The rule was replaced, but deactivation requires human confirmation and this "
+                    "MCP client cannot display a confirmation prompt, so the status was left unchanged.",
+                )
             if not outcome.confirmed:
                 logger.info(f"Deactivation after replace not confirmed for rule {rule_id} in policy {policy_id}")
                 return _status_mismatch(
@@ -807,8 +827,12 @@ async def delete_policy_rule(ctx: Context, policy_id: str, rule_id: str) -> Dict
         ctx,
         message=DELETE_POLICY_RULE.format(rule_id=rule_id, policy_id=policy_id),
         schema=DeleteConfirmation,
-        auto_confirm_on_fallback=True,
+        tool_name="delete_policy_rule",
+        resource=f"{policy_id}/{rule_id}",
     )
+
+    if outcome.refused:
+        return outcome.fallback_response
 
     if not outcome.confirmed:
         logger.info(f"Policy rule deletion cancelled for {rule_id}")
@@ -884,8 +908,12 @@ async def deactivate_policy_rule(ctx: Context, policy_id: str, rule_id: str) -> 
         ctx,
         message=DEACTIVATE_POLICY_RULE.format(rule_id=rule_id, policy_id=policy_id),
         schema=DeactivateConfirmation,
-        auto_confirm_on_fallback=True,
+        tool_name="deactivate_policy_rule",
+        resource=f"{policy_id}/{rule_id}",
     )
+
+    if outcome.refused:
+        return outcome.fallback_response
 
     if not outcome.confirmed:
         logger.info(f"Policy rule deactivation cancelled for {rule_id}")

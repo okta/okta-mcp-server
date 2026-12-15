@@ -13,9 +13,15 @@ from mcp.server.fastmcp import Context
 
 from okta_mcp_server.server import mcp
 from okta_mcp_server.utils.client import get_okta_client
-from okta_mcp_server.utils.pagination import build_query_params, create_paginated_response, extract_after_cursor, paginate_all_results
+from okta_mcp_server.utils.pagination import (
+    build_query_params,
+    create_paginated_response,
+    extract_after_cursor,
+    paginate_all_results,
+)
 from okta_mcp_server.utils.scope_guard import require_scopes
 from okta_mcp_server.utils.serialization import json_response
+from okta_mcp_server.utils.untrusted import add_untrusted_meta, wrap_log_events
 
 # Workaround for SDK v3.1.0 bug: when Behavior Detection is enabled the Okta API returns
 # `userBehaviors` as List[dict], but LogSecurityContext expects List[StrictStr], which
@@ -23,6 +29,7 @@ from okta_mcp_server.utils.serialization import json_response
 # Fix: relax the annotation to Optional[List[Any]] and force a Pydantic schema rebuild.
 try:
     import typing as _typing
+
     from okta.models.log_security_context import LogSecurityContext as _LogSecurityContext
 
     _patched_type = _typing.Optional[_typing.List[_typing.Any]]
@@ -282,6 +289,7 @@ async def get_logs(
                 }
             result = create_paginated_response([], response, fetch_all)
             _add_failure_deny_reminder(result)
+            add_untrusted_meta(result)
             return result
 
         log_count = len(logs)
@@ -311,13 +319,19 @@ async def get_logs(
             logger.info(
                 f"Successfully retrieved {len(all_logs)} log entries across {pagination_info['pages_fetched']} pages"
             )
-            result = create_paginated_response(all_logs, response, fetch_all_used=True, pagination_info=pagination_info)
+            # Attacker-influenced fields are delimited before the payload reaches
+            # the LLM — see utils/untrusted.py.
+            result = create_paginated_response(
+                wrap_log_events(all_logs), response, fetch_all_used=True, pagination_info=pagination_info
+            )
             _add_failure_deny_reminder(result)
+            add_untrusted_meta(result)
             return result
         else:
             logger.info(f"Successfully retrieved {log_count} system log entries")
-            result = create_paginated_response(logs, response, fetch_all_used=fetch_all)
+            result = create_paginated_response(wrap_log_events(logs), response, fetch_all_used=fetch_all)
             _add_failure_deny_reminder(result)
+            add_untrusted_meta(result)
             return result
 
     except Exception as e:

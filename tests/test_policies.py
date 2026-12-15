@@ -277,11 +277,11 @@ class TestUpdatePolicyRuleStatus:
 
     @pytest.mark.asyncio
     @patch("okta_mcp_server.tools.policies.policies.get_okta_client")
-    async def test_deactivates_and_refetches_when_replace_keeps_active(self, mock_get_client, ctx_no_elicitation):
+    async def test_deactivates_and_refetches_when_replace_keeps_active(self, mock_get_client, ctx_elicit_accept_true):
         client = _status_client(replaced=_rule("ACTIVE"), fetched=_rule("INACTIVE"))
         mock_get_client.return_value = client
 
-        result = await self._update(ctx_no_elicitation, "INACTIVE")
+        result = await self._update(ctx_elicit_accept_true, "INACTIVE")
 
         client.deactivate_policy_rule.assert_awaited_once_with(POLICY_ID, RULE_ID)
         client.activate_policy_rule.assert_not_called()
@@ -321,11 +321,11 @@ class TestUpdatePolicyRuleStatus:
 
     @pytest.mark.asyncio
     @patch("okta_mcp_server.tools.policies.policies.get_okta_client")
-    async def test_lifecycle_error_returns_rule_with_warning(self, mock_get_client, ctx_no_elicitation):
+    async def test_lifecycle_error_returns_rule_with_warning(self, mock_get_client, ctx_elicit_accept_true):
         client = _status_client(replaced=_rule("ACTIVE"), lifecycle_err=Exception("E0000006 forbidden"))
         mock_get_client.return_value = client
 
-        result = await self._update(ctx_no_elicitation, "INACTIVE")
+        result = await self._update(ctx_elicit_accept_true, "INACTIVE")
 
         client.get_policy_rule.assert_not_called()
         assert result["status"] == "ACTIVE"
@@ -335,22 +335,22 @@ class TestUpdatePolicyRuleStatus:
 
     @pytest.mark.asyncio
     @patch("okta_mcp_server.tools.policies.policies.get_okta_client")
-    async def test_refetch_still_mismatched_returns_warning(self, mock_get_client, ctx_no_elicitation):
+    async def test_refetch_still_mismatched_returns_warning(self, mock_get_client, ctx_elicit_accept_true):
         client = _status_client(replaced=_rule("ACTIVE"), fetched=_rule("ACTIVE"))
         mock_get_client.return_value = client
 
-        result = await self._update(ctx_no_elicitation, "INACTIVE")
+        result = await self._update(ctx_elicit_accept_true, "INACTIVE")
 
         assert result["status"] == "ACTIVE"
         assert "Requested status INACTIVE but the rule is ACTIVE" in result["warning"]
 
     @pytest.mark.asyncio
     @patch("okta_mcp_server.tools.policies.policies.get_okta_client")
-    async def test_refetch_failure_reports_requested_status_with_warning(self, mock_get_client, ctx_no_elicitation):
+    async def test_refetch_failure_reports_requested_status_with_warning(self, mock_get_client, ctx_elicit_accept_true):
         client = _status_client(replaced=_rule("ACTIVE"), get_err=Exception("timeout"))
         mock_get_client.return_value = client
 
-        result = await self._update(ctx_no_elicitation, "INACTIVE")
+        result = await self._update(ctx_elicit_accept_true, "INACTIVE")
 
         assert result["status"] == "INACTIVE"
         assert "re-reading the rule failed" in result["warning"]
@@ -395,6 +395,21 @@ class TestUpdatePolicyRuleStatus:
         assert result["status"] == "ACTIVE"
         assert "deactivation was not confirmed" in result["warning"]
         assert "deactivate_policy_rule" in result["warning"]
+
+    @pytest.mark.asyncio
+    @patch("okta_mcp_server.tools.policies.policies.get_okta_client")
+    async def test_deactivation_refused_when_client_cannot_confirm(self, mock_get_client, ctx_no_elicitation):
+        """This path used auto_confirm_on_fallback=True, so on a
+        client that cannot prompt it deactivated the rule with nobody asked.
+        It must now leave the status unchanged and say why."""
+        client = _status_client(replaced=_rule("ACTIVE"))
+        mock_get_client.return_value = client
+
+        result = await self._update(ctx_no_elicitation, "INACTIVE")
+
+        client.deactivate_policy_rule.assert_not_called()
+        assert result["status"] == "ACTIVE"
+        assert "cannot display a confirmation prompt" in result["warning"]
 
     @pytest.mark.asyncio
     @patch("okta_mcp_server.tools.policies.policies.get_okta_client")
