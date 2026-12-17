@@ -1,6 +1,18 @@
 # Changelog
 All notable changes to this project will be documented in this file.
 
+## v1.1.10
+
+### Bug Fixes
+- `create_policy` / `update_policy` now apply the requested group scope, settings and status. Previously every policy was created **ACTIVE and scoped to "Everyone"**, whatever was requested, and `update_policy` could put a group-scoped policy back to org-wide. Two causes:
+  - The SDK's `create_policy` / `replace_policy` coerce a dict to the base `Policy` model, which has no `conditions` or `settings` fields, so both were dropped from the request (with no group condition, Okta applies the policy to Everyone). The tools now send `policy_data` to Okta as given through the SDK's request executor, the same approach as `install_oin_app`. The typed `Policy` subclasses were not used: `AccessPolicy` fails to parse Okta's own response, `DeviceSignalCollectionPolicy` rejects its own type value, and `PasswordPolicy` adds complexity defaults the caller didn't send, which a full-replace `PUT` would then write to the org.
+  - Okta ignores `status` in the request body. Create now uses `?activate=false` when `INACTIVE` is requested (this works on Identity Engine orgs, although the SDK documents it as Classic Engine only). Update follows the replace with `activate_policy` / `deactivate_policy` and returns the re-fetched policy.
+- Deactivating through `update_policy` follows the v1.1.9 fail-closed confirmation contract, the same as `update_policy_rule`: the user is asked first, and the decision is written to the audit log under `tool=update_policy`. If the user declines, or the MCP client cannot display a confirmation prompt, the policy is still replaced but keeps its current status, and the result carries a `warning`. Activating does not prompt.
+- If the returned `status` or `conditions.people.groups` still differs from the request, the policy is returned with a `warning` listing each difference. `type` and `status` are matched case-insensitively; a missing `type` on create, or a `status` other than `ACTIVE` / `INACTIVE`, is rejected before any API call. Docstrings now explain group scoping and that `update_policy` is a full replace.
+
+### Improvements
+- Added `tests/test_policy_create_update.py` (36 tests) covering the request body sent for all 8 policy types, `?activate=false`, the lifecycle follow-up with accept / decline / cancel / refusal, and every warning path. The two `create_policy` / `update_policy` empty-body tests in `tests/test_none_body_guards.py` now mock the request executor.
+
 ## v1.1.9
 
 ### Security
