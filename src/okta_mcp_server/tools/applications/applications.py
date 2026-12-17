@@ -46,7 +46,12 @@ def _build_application_model(app_config: Dict[str, Any]) -> Any:
 from okta_mcp_server.utils.client import get_okta_client
 from okta_mcp_server.utils.elicitation import DeactivateConfirmation, DeleteConfirmation, elicit_or_fallback
 from okta_mcp_server.utils.messages import DEACTIVATE_APPLICATION, DELETE_APPLICATION
-from okta_mcp_server.utils.pagination import build_query_params, create_paginated_response, extract_after_cursor, paginate_all_results
+from okta_mcp_server.utils.pagination import (
+    build_query_params,
+    create_paginated_response,
+    extract_after_cursor,
+    paginate_all_results,
+)
 from okta_mcp_server.utils.scope_guard import require_scopes
 from okta_mcp_server.utils.serialization import json_response, none_body_error
 from okta_mcp_server.utils.validation import validate_ids
@@ -304,26 +309,15 @@ async def delete_application(ctx: Context, app_id: str) -> list:
     """
     logger.warning(f"Deletion requested for application {app_id}")
 
-    fallback_payload = {
-        "confirmation_required": True,
-        "message": (
-            f"To confirm deletion of application {app_id}, please call the "
-            f"'confirm_delete_application' tool with app_id='{app_id}' and "
-            f"confirmation='DELETE'."
-        ),
-        "app_id": app_id,
-        "tool_to_use": "confirm_delete_application",
-    }
-
     outcome = await elicit_or_fallback(
         ctx,
         message=DELETE_APPLICATION.format(app_id=app_id),
         schema=DeleteConfirmation,
-        fallback_payload=fallback_payload,
+        tool_name="delete_application",
+        resource=app_id,
     )
 
-    if not outcome.used_elicitation:
-        logger.info(f"Elicitation unavailable for application {app_id} — returning fallback confirmation prompt")
+    if outcome.refused:
         return [outcome.fallback_response]
 
     if not outcome.confirmed:
@@ -348,54 +342,6 @@ async def delete_application(ctx: Context, app_id: str) -> list:
     except Exception as e:
         logger.error(f"Exception while deleting application {app_id}: {type(e).__name__}: {e}")
         return [{"error": f"Exception: {e}"}]
-
-
-@mcp.tool()
-@require_scopes("okta.apps.manage", error_return_type="list")
-@validate_ids("app_id")
-@json_response
-async def confirm_delete_application(ctx: Context, app_id: str, confirmation: str) -> list:
-    """Confirm and execute application deletion after receiving confirmation.
-
-    .. deprecated::
-        This tool exists for backward compatibility with clients that do not
-        support MCP elicitation.  New clients should rely on the built-in
-        elicitation prompt in ``delete_application`` instead.
-
-    This function MUST ONLY be called after the human user has explicitly typed 'DELETE' as confirmation.
-    NEVER call this function automatically after delete_application.
-
-    Parameters:
-        app_id (str, required): The ID of the application to delete
-        confirmation (str, required): Must be 'DELETE' to confirm deletion
-
-    Returns:
-        List containing the result of the deletion operation.
-    """
-    logger.info(f"Processing deletion confirmation for application {app_id} (deprecated flow)")
-
-    if confirmation != "DELETE":
-        logger.warning(f"Application deletion cancelled for {app_id} - incorrect confirmation")
-        return [{"error": "Deletion cancelled. Confirmation 'DELETE' was not provided correctly."}]
-
-    manager = ctx.request_context.lifespan_context.okta_auth_manager
-
-    try:
-        client = await get_okta_client(manager)
-        logger.debug(f"Calling Okta API to delete application {app_id}")
-
-        result = await client.delete_application(app_id)
-        err = result[-1]
-
-        if err:
-            logger.error(f"Okta API error while deleting application {app_id}: {err}")
-            return [{"error": str(err)}]
-
-        logger.info(f"Successfully deleted application: {app_id}")
-        return [{"message": f"Application {app_id} deleted successfully"}]
-    except Exception as e:
-        logger.error(f"Exception while deleting application {app_id}: {type(e).__name__}: {e}")
-        return [{"exception": str(e)}]
 
 
 @mcp.tool()
@@ -452,8 +398,12 @@ async def deactivate_application(ctx: Context, app_id: str) -> list:
         ctx,
         message=DEACTIVATE_APPLICATION.format(app_id=app_id),
         schema=DeactivateConfirmation,
-        auto_confirm_on_fallback=True,
+        tool_name="deactivate_application",
+        resource=app_id,
     )
+
+    if outcome.refused:
+        return [outcome.fallback_response]
 
     if not outcome.confirmed:
         logger.info(f"Application deactivation cancelled for {app_id}")

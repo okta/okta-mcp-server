@@ -26,6 +26,7 @@ from okta_mcp_server.utils.pagination import (
 )
 from okta_mcp_server.utils.scope_guard import require_scopes
 from okta_mcp_server.utils.serialization import json_response
+from okta_mcp_server.utils.untrusted import add_untrusted_meta, wrap_log_events
 
 # Login-related eventTypes we care about for categorisation
 _LOGIN_EVENT_TYPES = {
@@ -108,6 +109,7 @@ async def _fetch_logs_for_outcome(
             return await client.list_log_events(**p)
 
         label = outcome
+
         async def _on_page(pages, total):
             if pages % 5 == 0 and ctx:
                 await ctx.info(f"Fetching {label} logs... {total} fetched so far ({pages} pages)")
@@ -250,22 +252,27 @@ async def get_login_failures(
             "Narrow the time window for complete results."
         )
 
+    # Log events record activity performed by unauthenticated third parties, so
+    # attacker-influenced fields are delimited before the payload reaches the
+    # LLM.  See utils/untrusted.py for why this is done here rather than in the
+    # shared serializer.
     result = {
         "failures": {
-            "login_events": failure_categorised["login_events"],
-            "other_events": failure_categorised["other_events"],
+            "login_events": wrap_log_events(failure_categorised["login_events"]),
+            "other_events": wrap_log_events(failure_categorised["other_events"]),
             "total": len(failure_events),
             "pagination": failure_pagination,
         },
         "denials": {
-            "login_events": deny_categorised["login_events"],
-            "other_events": deny_categorised["other_events"],
+            "login_events": wrap_log_events(deny_categorised["login_events"]),
+            "other_events": wrap_log_events(deny_categorised["other_events"]),
             "total": len(deny_events),
             "pagination": deny_pagination,
         },
         "summary": summary,
         "time_window": {"since": since, "until": until},
     }
+    add_untrusted_meta(result)
 
     if warnings:
         result["warnings"] = warnings

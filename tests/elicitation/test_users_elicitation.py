@@ -83,31 +83,38 @@ class TestDeactivateUserElicitation:
 # ===================================================================
 
 class TestDeactivateUserFallback:
-    """Tests for deactivate_user when the client does NOT support elicitation.
+    """deactivate_user when the client does NOT support elicitation.
 
-    Pre-elicitation behaviour: the operation proceeds directly without
-    confirmation because there was never a separate confirm tool for users.
+    This previously proceeded without asking anyone, because
+    ``auto_confirm_on_fallback=True`` treated "cannot ask" as consent. It must
+    now refuse, and critically must not reach the Okta API.
     """
 
     @pytest.mark.asyncio
     @patch("okta_mcp_server.tools.users.users.get_okta_client")
-    async def test_fallback_proceeds_with_deactivation(self, mock_get_client, ctx_no_elicitation, mock_okta_client):
+    async def test_fallback_refuses_and_does_not_call_okta(
+        self, mock_get_client, ctx_no_elicitation, mock_okta_client
+    ):
         mock_get_client.return_value = mock_okta_client
 
         result = await deactivate_user(user_id=USER_ID, ctx=ctx_no_elicitation)
 
-        mock_okta_client.deactivate_user.assert_awaited_once_with(USER_ID)
-        assert "deactivated successfully" in result[0]["message"]
+        mock_okta_client.deactivate_user.assert_not_awaited()
+        assert result[0]["performed"] is False
+        assert result[0]["confirmation_unavailable"] is True
+        assert result[0]["tool"] == "deactivate_user"
 
     @pytest.mark.asyncio
     @patch("okta_mcp_server.tools.users.users.get_okta_client")
-    async def test_exception_fallback_proceeds_with_deactivation(self, mock_get_client, ctx_elicit_exception, mock_okta_client):
+    async def test_exception_fallback_refuses_and_does_not_call_okta(
+        self, mock_get_client, ctx_elicit_exception, mock_okta_client
+    ):
         mock_get_client.return_value = mock_okta_client
 
         result = await deactivate_user(user_id=USER_ID, ctx=ctx_elicit_exception)
 
-        mock_okta_client.deactivate_user.assert_awaited_once_with(USER_ID)
-        assert "deactivated successfully" in result[0]["message"]
+        mock_okta_client.deactivate_user.assert_not_awaited()
+        assert result[0]["performed"] is False
 
 
 # ===================================================================
@@ -171,28 +178,33 @@ class TestDeleteDeactivatedUserElicitation:
 # ===================================================================
 
 class TestDeleteDeactivatedUserFallback:
-    """Tests for delete_deactivated_user when the client does NOT support elicitation.
+    """delete_deactivated_user when the client does NOT support elicitation.
 
-    Pre-elicitation behaviour: the operation proceeds directly without
-    confirmation because there was never a separate confirm tool for users.
+    A permanent deletion previously went ahead without anyone
+    being asked. It must now refuse without reaching the Okta API.
     """
 
     @pytest.mark.asyncio
     @patch("okta_mcp_server.tools.users.users.get_okta_client")
-    async def test_fallback_proceeds_with_deletion(self, mock_get_client, ctx_no_elicitation, mock_okta_client):
+    async def test_fallback_refuses_and_does_not_call_okta(
+        self, mock_get_client, ctx_no_elicitation, mock_okta_client
+    ):
         mock_get_client.return_value = mock_okta_client
 
         result = await delete_deactivated_user(user_id=USER_ID, ctx=ctx_no_elicitation)
 
-        mock_okta_client.delete_user.assert_awaited_once_with(USER_ID)
-        assert "deleted successfully" in result[0]["message"]
+        mock_okta_client.delete_user.assert_not_awaited()
+        assert result[0]["performed"] is False
+        assert result[0]["tool"] == "delete_deactivated_user"
 
     @pytest.mark.asyncio
     @patch("okta_mcp_server.tools.users.users.get_okta_client")
-    async def test_exception_fallback_proceeds_with_deletion(self, mock_get_client, ctx_elicit_exception, mock_okta_client):
+    async def test_exception_fallback_refuses_and_does_not_call_okta(
+        self, mock_get_client, ctx_elicit_exception, mock_okta_client
+    ):
         mock_get_client.return_value = mock_okta_client
 
         result = await delete_deactivated_user(user_id=USER_ID, ctx=ctx_elicit_exception)
 
-        mock_okta_client.delete_user.assert_awaited_once_with(USER_ID)
-        assert "deleted successfully" in result[0]["message"]
+        mock_okta_client.delete_user.assert_not_awaited()
+        assert result[0]["performed"] is False

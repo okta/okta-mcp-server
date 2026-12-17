@@ -636,6 +636,17 @@ The Okta Open Source MCP Server provides the following tools for LLMs to interac
 | `replace_device_assurance_policy`     | Fully replace an existing Device Assurance Policy             | - `Update the MacOS policy to require OS 14.5` <br> - `Enable secure hardware requirement for our Windows policy` <br> - `Change the minimum OS version for our iOS policy`                      |
 | `delete_device_assurance_policy`      | Delete a Device Assurance Policy (prompts for confirmation)   | - `Delete the old Windows compliance policy` <br> - `Remove the deprecated Android policy` <br> - `Clean up unused device assurance policies`                                                    |
 
+> **Advanced Posture Checks are read-only.** Policies using Okta's Advanced Posture Checks
+> (`devicePostureChecks`) are fully readable — `list_device_assurance_policies` and
+> `get_device_assurance_policy` return their configuration, and read responses include an
+> `advanced_posture_checks` advisory noting the write limitation.
+>
+> They cannot be **created or modified** through this server. `replace_device_assurance_policy`
+> performs a full replacement and cannot include the `devicePostureChecks` configuration in its
+> request, so it deliberately **refuses** to run against such a policy rather than permanently
+> removing the posture checks. To change these policies, use the Okta Admin Console
+> (**Security → Device Assurance**).
+
 ### Logs
 
 > **Required scope:** `okta.logs.read`
@@ -749,10 +760,28 @@ The Okta Open Source MCP Server provides the following tools for LLMs to interac
 
 ### Confirmation for Destructive Operations
 
-All destructive operations (deleting groups, applications, policies, policy rules, device assurance policies, and deactivating/deleting users) use the **[MCP Elicitation API](https://modelcontextprotocol.io/specification/2025-06-18/client/elicitation)** to prompt the user for explicit confirmation before proceeding.
+Destructive operations (deleting groups, applications, policies, policy rules, device assurance policies, and deactivating/deleting users) use the **[MCP Elicitation API](https://modelcontextprotocol.io/specification/2025-06-18/client/elicitation)** to prompt for explicit human confirmation before proceeding.
 
-- **Clients that support elicitation** (e.g., Claude Desktop with MCP SDK ≥ 1.26): The user sees a confirmation dialog directly in the chat UI. They can accept, decline, or cancel.
-- **Clients that do not yet support elicitation**: The tool returns a JSON payload describing the pending action so the LLM can relay the confirmation request to the user. The deprecated `confirm_delete_group` / `confirm_delete_application` tools remain available as a fallback for these clients.
+- **Clients that support elicitation** (e.g., Claude Desktop, Claude Code, and any client on MCP SDK ≥ 1.26): the user sees a confirmation dialog in the chat UI naming the operation and its effect, and can accept, decline, or cancel.
+- **Clients that do not support elicitation**: the operation is **refused**. The tool returns a payload with `"performed": false` explaining that confirmation could not be obtained. There is no second tool that can be called instead — a confirmation value passed as ordinary tool input cannot establish that a human supplied it, so no such path is offered.
+
+> **Confirmation fails closed.** The server never treats a client's inability to ask as consent. If no confirmation can be obtained, the operation does not run and no Okta API call is made.
+
+Every confirmation decision — approved, declined, or refused — is written to the server log as a structured audit record (`audit=confirmation`) naming the tool, the target resource, and the outcome. Set `OKTA_LOG_FILE` to persist these to disk.
+
+### MCP Tool Annotations
+
+Every tool the server publishes carries [MCP Tool Annotations](https://modelcontextprotocol.io/specification/2025-06-18/server/tools) in its `tools/list` definition, so an MCP client can apply its own policy before dispatching a call:
+
+| Annotations | Applied to | Count |
+| ----------- | ---------- | ----- |
+| `readOnlyHint: true`, `destructiveHint: false` | Tools requiring an `okta.*.read` scope | 47 |
+| `readOnlyHint: false`, `destructiveHint: true` | Write tools that delete, deactivate, remove, replace, or update existing state | 41 |
+| `readOnlyHint: false`, `destructiveHint: false` | Write tools that only add state — `create_*`, `activate_*`, `upload_*`, `verify_*`, `install_oin_app`, `send_test_email`, `upsert_custom_domain_certificate` | 21 |
+
+A client that understands annotations can use `destructiveHint` to require human approval before a destructive tool runs. Note that `add_user_to_group` is published as destructive despite being additive in mechanics, because it grants the target group's application assignments and administrator roles.
+
+> **Annotations are hints, not enforcement.** The MCP specification requires clients to treat tool annotations as untrusted, and acting on them is optional. A client that ignores annotations gains no protection from them — they are a defence-in-depth signal, not a substitute for the server-side confirmation described above.
 
 ## � Scope-Based Tool Loading
 
@@ -779,7 +808,7 @@ The Okta Open Source MCP Server uses a **scope-based tool loading** mechanism to
 | `okta.policies.manage` | `create_policy`, `update_policy`, `delete_policy`, `activate_policy`, `deactivate_policy`, `create_policy_rule`, `update_policy_rule`, `delete_policy_rule`, `activate_policy_rule`, `deactivate_policy_rule` |
 | `okta.deviceAssurance.read` | `list_device_assurance_policies`, `get_device_assurance_policy` |
 | `okta.deviceAssurance.manage` | `create_device_assurance_policy`, `replace_device_assurance_policy`, `delete_device_assurance_policy` |
-| `okta.logs.read` | `get_logs` |
+| `okta.logs.read` | `get_logs`, `get_login_failures` |
 | `okta.brands.read` | `list_brands`, `get_brand`, `list_brand_domains`, `list_brand_themes`, `get_brand_theme`, `get_sign_in_page_resources`, `get_customized_sign_in_page`, `get_default_sign_in_page`, `get_preview_sign_in_page`, `list_sign_in_widget_versions`, `get_error_page_resources`, `get_customized_error_page`, `get_default_error_page`, `get_preview_error_page`, `get_sign_out_page_settings` |
 | `okta.brands.manage` | `create_brand`, `replace_brand`, `delete_brand`, `replace_brand_theme`, `upload_brand_theme_logo`, `delete_brand_theme_logo`, `upload_brand_theme_favicon`, `delete_brand_theme_favicon`, `upload_brand_theme_background_image`, `delete_brand_theme_background_image`, `replace_customized_sign_in_page`, `delete_customized_sign_in_page`, `replace_preview_sign_in_page`, `delete_preview_sign_in_page`, `replace_customized_error_page`, `delete_customized_error_page`, `replace_preview_error_page`, `delete_preview_error_page`, `replace_sign_out_page_settings` |
 | `okta.templates.read` | `list_email_templates`, `get_email_template`, `list_email_customizations`, `get_email_customization`, `get_email_customization_preview`, `get_email_default_content`, `get_email_default_content_preview`, `get_email_settings` |

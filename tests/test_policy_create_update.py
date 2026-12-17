@@ -14,7 +14,8 @@ Two defects are covered:
    request executor; these tests assert the exact body that reaches the wire.
 2. ``status`` was ignored because Okta disregards it in the body. Create now
    uses ``?activate=false``; update follows the replace with the lifecycle call,
-   and deactivating asks for the same confirmation as deactivate_policy.
+   and deactivating asks for the same confirmation as deactivate_policy. On a
+   client that cannot prompt, deactivation is refused (fail closed).
 
 Any remaining difference in status or group scope is returned as a ``warning``.
 """
@@ -28,6 +29,7 @@ import okta.models as okta_models
 import pytest
 
 from okta_mcp_server.tools.policies.policies import create_policy, update_policy
+from okta_mcp_server.utils.elicitation import elicit_or_fallback
 
 POLICY_ID = "00p1a2b3c4d5e6f7g8h9"
 GROUP_ID = "00g1a2b3c4d5e6f7g8h9"
@@ -334,6 +336,36 @@ class TestUpdateStatus:
         assert result["status"] == "ACTIVE"
         assert "deactivation was not confirmed" in result["warning"]
         assert "status: requested INACTIVE, got ACTIVE" in result["warning"]
+
+    @pytest.mark.asyncio
+    @patch(PATCH_CLIENT)
+    async def test_deactivation_refused_when_client_cannot_confirm(self, mock_get_client, ctx_no_elicitation):
+        """Fail closed: a client that can't prompt must not get an implicit deactivation."""
+        data = _password_policy(status="INACTIVE")
+        client, executor = _client(_okta_response(data, status="ACTIVE"))
+        mock_get_client.return_value = client
+
+        result = await update_policy(ctx=ctx_no_elicitation, policy_id=POLICY_ID, policy_data=data)
+
+        client.deactivate_policy.assert_not_called()
+        assert [r["method"] for r in executor.requests] == ["PUT"]
+        assert result["status"] == "ACTIVE"
+        assert "cannot display a confirmation prompt" in result["warning"]
+        assert "status: requested INACTIVE, got ACTIVE" in result["warning"]
+        assert "deactivate_policy" in result["warning"]
+
+    @pytest.mark.asyncio
+    @patch(PATCH_CLIENT)
+    async def test_deactivation_decision_is_audited_under_update_policy(self, mock_get_client, ctx_elicit_accept_true):
+        data = _password_policy(status="INACTIVE")
+        client, _ = _client(_okta_response(data, status="ACTIVE"), _okta_response(data, status="INACTIVE"))
+        mock_get_client.return_value = client
+
+        with patch("okta_mcp_server.tools.policies.policies.elicit_or_fallback", wraps=elicit_or_fallback) as spy:
+            await update_policy(ctx=ctx_elicit_accept_true, policy_id=POLICY_ID, policy_data=data)
+
+        assert spy.await_args.kwargs["tool_name"] == "update_policy"
+        assert spy.await_args.kwargs["resource"] == POLICY_ID
 
     @pytest.mark.asyncio
     @patch(PATCH_CLIENT)

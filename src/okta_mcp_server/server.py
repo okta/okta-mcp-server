@@ -15,7 +15,12 @@ from loguru import logger
 from mcp.server.fastmcp import FastMCP
 
 from okta_mcp_server.utils.auth.auth_manager import OktaAuthManager
-from okta_mcp_server.utils.scope_guard import get_disabled_tools, get_startup_scopes, prune_tools_by_scope
+from okta_mcp_server.utils.scope_guard import (
+    apply_tool_annotations,
+    get_disabled_tools,
+    get_startup_scopes,
+    prune_tools_by_scope,
+)
 from okta_mcp_server.utils.serialization import json_response
 
 LOG_FILE = os.environ.get("OKTA_LOG_FILE")
@@ -45,6 +50,10 @@ async def okta_authorisation_flow(server: FastMCP) -> AsyncIterator[OktaAppConte
         logger.info("Okta authentication completed (refresh or new auth)")
 
     prune_tools_by_scope(server, manager)
+
+    # Publish readOnlyHint / destructiveHint on the surviving tools so a client
+    # can apply its own confirmation policy. Must run after pruning.
+    apply_tool_annotations(server)
 
     yield OktaAppContext(okta_auth_manager=manager)
 

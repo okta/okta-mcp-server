@@ -422,8 +422,12 @@ async def deactivate_user(user_id: str, ctx: Context = None) -> list:
         ctx,
         message=DEACTIVATE_USER.format(user_id=user_id),
         schema=DeactivateConfirmation,
-        auto_confirm_on_fallback=True,
+        tool_name="deactivate_user",
+        resource=user_id,
     )
+
+    if outcome.refused:
+        return [outcome.fallback_response]
 
     if not outcome.confirmed:
         logger.info(f"User deactivation cancelled for {user_id}")
@@ -471,8 +475,12 @@ async def delete_deactivated_user(user_id: str, ctx: Context = None) -> list:
         ctx,
         message=DELETE_USER.format(user_id=user_id),
         schema=DeleteConfirmation,
-        auto_confirm_on_fallback=True,
+        tool_name="delete_deactivated_user",
+        resource=user_id,
     )
+
+    if outcome.refused:
+        return [outcome.fallback_response]
 
     if not outcome.confirmed:
         logger.info(f"User deletion cancelled for {user_id}")
