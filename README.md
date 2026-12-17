@@ -663,7 +663,11 @@ For `DENY` events, both log tools surface the denying policy rule's identity —
 event records only *that* a rule denied, never *what* it required, so the rule itself must be fetched
 before a root cause is stated. The identity is read from `debugContext.debugData`, which Okta documents
 as a troubleshooting aid rather than a stable data contract; a missing field means "not reported by this
-event" and is never a meaningful negative. The guidance also explains how to read `policyRulePriority`:
+event" and is never a meaningful negative. Because `debugData` is third-party data, `denying_rules`
+follows the same untrusted-content boundary as the log events: `rule_name` and `policy_type` are wrapped
+in `[UNTRUSTED_DATA]` markers, `policy_id` / `rule_id` are kept only when they are an exact Okta object ID (20 letters/digits),
+and the server-written `summary` and `guidance` never repeat any of these values. A `DENY` query that
+returns no events gets no `guidance`. The guidance also explains how to read `policyRulePriority`:
 rules evaluate in priority order, a lower number evaluates earlier, the first match wins, and a denial
 from the policy's catch-all rule means **no permissive rule matched** — not that a specific rule examined
 and rejected the user. The two call for different fixes.
@@ -773,10 +777,28 @@ and rejected the user. The two call for different fixes.
 
 ### Confirmation for Destructive Operations
 
-All destructive operations (deleting groups, applications, policies, policy rules, device assurance policies, and deactivating/deleting users) use the **[MCP Elicitation API](https://modelcontextprotocol.io/specification/2025-06-18/client/elicitation)** to prompt the user for explicit confirmation before proceeding.
+Destructive operations (deleting groups, applications, policies, policy rules, device assurance policies, and deactivating/deleting users) use the **[MCP Elicitation API](https://modelcontextprotocol.io/specification/2025-06-18/client/elicitation)** to prompt for explicit human confirmation before proceeding.
 
-- **Clients that support elicitation** (e.g., Claude Desktop with MCP SDK ≥ 1.26): The user sees a confirmation dialog directly in the chat UI. They can accept, decline, or cancel.
-- **Clients that do not yet support elicitation**: The tool returns a JSON payload describing the pending action so the LLM can relay the confirmation request to the user. The deprecated `confirm_delete_group` / `confirm_delete_application` tools remain available as a fallback for these clients.
+- **Clients that support elicitation** (e.g., Claude Desktop, Claude Code, and any client on MCP SDK ≥ 1.26): the user sees a confirmation dialog in the chat UI naming the operation and its effect, and can accept, decline, or cancel.
+- **Clients that do not support elicitation**: the operation is **refused**. The tool returns a payload with `"performed": false` explaining that confirmation could not be obtained. There is no second tool that can be called instead — a confirmation value passed as ordinary tool input cannot establish that a human supplied it, so no such path is offered.
+
+> **Confirmation fails closed.** The server never treats a client's inability to ask as consent. If no confirmation can be obtained, the operation does not run and no Okta API call is made.
+
+Every confirmation decision — approved, declined, or refused — is written to the server log as a structured audit record (`audit=confirmation`) naming the tool, the target resource, and the outcome. Set `OKTA_LOG_FILE` to persist these to disk.
+
+### MCP Tool Annotations
+
+Every tool the server publishes carries [MCP Tool Annotations](https://modelcontextprotocol.io/specification/2025-06-18/server/tools) in its `tools/list` definition, so an MCP client can apply its own policy before dispatching a call:
+
+| Annotations | Applied to | Count |
+| ----------- | ---------- | ----- |
+| `readOnlyHint: true`, `destructiveHint: false` | Tools requiring an `okta.*.read` scope | 47 |
+| `readOnlyHint: false`, `destructiveHint: true` | Write tools that delete, deactivate, remove, replace, or update existing state | 41 |
+| `readOnlyHint: false`, `destructiveHint: false` | Write tools that only add state — `create_*`, `activate_*`, `upload_*`, `verify_*`, `install_oin_app`, `send_test_email`, `upsert_custom_domain_certificate` | 21 |
+
+A client that understands annotations can use `destructiveHint` to require human approval before a destructive tool runs. Note that `add_user_to_group` is published as destructive despite being additive in mechanics, because it grants the target group's application assignments and administrator roles.
+
+> **Annotations are hints, not enforcement.** The MCP specification requires clients to treat tool annotations as untrusted, and acting on them is optional. A client that ignores annotations gains no protection from them — they are a defence-in-depth signal, not a substitute for the server-side confirmation described above.
 
 ## � Scope-Based Tool Loading
 
