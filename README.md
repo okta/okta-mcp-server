@@ -654,6 +654,23 @@ The Okta Open Source MCP Server provides the following tools for LLMs to interac
 | Tool        | Description                              | Usage Examples                                                                                                                                             |
 | ----------- | ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `get_logs`  | Retrieve system logs from your Okta org | - `Show me recent login attempts` <br> - `Find failed logins from the past 24 hours` <br> - `Get authentication logs for user john.doe@company.com`     |
+| `get_login_failures` | Investigate a login failure — returns authentication failures (`FAILURE`) **and** policy-blocked sign-ins (`DENY`) in one call, and names the policy rule behind each denial | - `Why can't jane.doe@company.com log in?` <br> - `Show me denied sign-ins from the last hour` <br> - `Investigate login failures for this user`     |
+
+For `DENY` events, both log tools surface the denying policy rule's identity — `policy_id`, `rule_id`,
+`rule_name`, `rule_priority` and `policy_type`, each present only when the event reported it — under
+`denying_rules`, together with a `guidance` list telling the model to call `get_policy_rule` /
+`list_policy_rules` (which need `okta.policies.read`) to read what the rule actually required. A DENY
+event records only *that* a rule denied, never *what* it required, so the rule itself must be fetched
+before a root cause is stated. The identity is read from `debugContext.debugData`, which Okta documents
+as a troubleshooting aid rather than a stable data contract; a missing field means "not reported by this
+event" and is never a meaningful negative. Because `debugData` is third-party data, `denying_rules`
+follows the same untrusted-content boundary as the log events: `rule_name` and `policy_type` are wrapped
+in `[UNTRUSTED_DATA]` markers, `policy_id` / `rule_id` are kept only when they are an exact Okta object ID (20 letters/digits),
+and the server-written `summary` and `guidance` never repeat any of these values. A `DENY` query that
+returns no events gets no `guidance`. The guidance also explains how to read `policyRulePriority`:
+rules evaluate in priority order, a lower number evaluates earlier, the first match wins, and a denial
+from the policy's catch-all rule means **no permissive rule matched** — not that a specific rule examined
+and rejected the user. The two call for different fixes.
 
 ### Brands
 
