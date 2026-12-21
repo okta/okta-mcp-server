@@ -11,7 +11,20 @@ All notable changes to this project will be documented in this file.
 - If the returned `status` or `conditions.people.groups` still differs from the request, the policy is returned with a `warning` listing each difference. `type` and `status` are matched case-insensitively; a missing `type` on create, or a `status` other than `ACTIVE` / `INACTIVE`, is rejected before any API call. Docstrings now explain group scoping and that `update_policy` is a full replace.
 
 ### Improvements
+- **System log tools now trace a `DENY` event back to the policy rule that denied it.** Previously `get_logs` and `get_login_failures` suggested plausible causes ("IP restriction, device trust, geo-fencing") but gave the model no way to reach the denying rule's actual requirements. For queries targeting `outcome.result eq "DENY"` that return events, both tools now attach:
+  - `denying_rules`: a list of `{policy_id, rule_id, rule_name, rule_priority, policy_type}`, each key present only when the event reported it, capped at 10 distinct rules. On `get_login_failures` it sits inside `denials`.
+  - `guidance`: instructions to call `get_policy_rule` / `list_policy_rules` for the rule's real conditions before stating a root cause.
+- **The v1.1.9 untrusted-content boundary is kept.** Rule identities come from `debugContext.debugData`, which v1.1.9 classifies as attacker-influenceable. Identities are collected from the raw events and sanitised: `policy_id` / `rule_id` are kept only if they are an exact Okta object ID (20 letters or digits, leaving no room for an injected instruction), so they can be passed to `get_policy_rule` unwrapped; `rule_name` / `policy_type` are wrapped in `[UNTRUSTED_DATA]` markers; `rule_priority` is kept only if numeric. The server-written `summary` and `guidance` never repeat any event value. The wrapping of the returned log events themselves is unchanged.
+- **Guidance only, no second OAuth scope.** Fetching the rule automatically would need `okta.policies.read`, and because `TOOL_SCOPE_REGISTRY` is single-scope, startup pruning would then remove `get_login_failures` for orgs that hold only `okta.logs.read`.
+- **`policyRulePriority` and catch-all semantics** are explained in both docstrings and the runtime guidance: a lower number is evaluated earlier, the first match wins, and a catch-all DENY means no permissive rule matched. The priority arrives as a string but must be read as a number ("10" is evaluated after "9"). The catch-all value is not hardcoded, because it is org-specific.
+- A `DENY` query that returns zero events no longer gets denial guidance; the FAILURE/DENY `reminder` is unchanged.
+
+### Testing
+- New `tests/test_system_logs.py`: rule extraction and sanitisation (malformed IDs, injected rule names, marker escape, non-numeric priorities), the v1.1.9 boundary on `items`, `summary` and `guidance`, retro-coverage for the FAILURE/DENY reminder, a regression guard for `to_jsonable`'s `model_dump`-before-`to_dict()` ordering (the SDK's `to_dict()` drops `debugData`), and docstring contracts.
 - Added `tests/test_policy_create_update.py` (36 tests) covering the request body sent for all 8 policy types, `?activate=false`, the lifecycle follow-up with accept / decline / cancel / refusal, and every warning path. The two `create_policy` / `update_policy` empty-body tests in `tests/test_none_body_guards.py` now mock the request executor.
+
+### Documentation
+- Added the missing `get_login_failures` row to the README Logs table and the `okta.logs.read` scope row, and documented `denying_rules` / `guidance`.
 
 ## v1.1.9
 
